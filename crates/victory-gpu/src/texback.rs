@@ -199,6 +199,7 @@ pub(crate) struct Back {
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    overwrite: Overwrite,
 }
 
 /// Whether read-back buffers of textures copied back are kept for the next copy of the same size
@@ -300,6 +301,83 @@ impl Back {
     }
 }
 
+// The proof is made from the actual D3D12 footprint at recording time.
+// The ticket is still checked and the destination queried at publication.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overwrite { Preserve, Full, Linear }
+
+fn stage38_full_overwrite() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE38_FULL_OVERWRITE"))
+}
+fn stage38_linear_publish() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE38_LINEAR_PUBLISH"))
+}
+static STAGE38_OVERWRITE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn overwrite(layout: &victory_formats::texture::Layout, size: usize,
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], rows: &[u32], row_bytes: &[u64],
+) -> Overwrite {
+    let ([footprint], [rows], [row_bytes]) = (footprints, rows, row_bytes) else { return Overwrite::Preserve };
+    let f = footprint.Footprint;
+    let d = &layout.desc;
+    let bytes = u64::from(d.width) * u64::from(d.element_bytes);
+    if layout.size != size as u64 || !layout.full_overwrite_2d()
+        || f.Width != d.width || f.Height != d.height || f.Depth != 1
+        || *rows != d.height || *row_bytes != bytes || u64::from(f.RowPitch) < bytes
+    { return Overwrite::Preserve; }
+    if d.swizzle == victory_formats::texture::Swizzle::LINEAR && u64::from(f.RowPitch) == bytes {
+        Overwrite::Linear
+    } else { Overwrite::Full }
+}
+
+// Do not convert the old failed-read/no-publication case into a partial
+// write. Only take the fast path for fully committed, ordinary readable
+// and writable mappings. Soft/lazy views and guarded pages retain the
+// original read_into path. This runs under the existing mapping gate and
+// ticket lock; the final copy still uses copy_mapped and watch notifications.
+fn overwrite_destination(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION,
+        MEM_COMMIT, PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_NOCACHE, PAGE_WRITECOMBINE};
+    if len == 0 || !crate::watch::soft_runs(at, len).is_empty() { return false; }
+    let Some(end) = at.checked_add(len) else { return false; };
+    let mut p = at;
+    while p < end {
+        // SAFETY: VirtualQuery writes a plain structure and never touches p.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe { VirtualQuery(p as *const _, &mut info, std::mem::size_of_val(&info)) };
+        if queried == 0 || info.State != MEM_COMMIT
+            || !matches!(info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE),
+                PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+        { return false; }
+        let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize) else { return false; };
+        if next <= p || info.BaseAddress as usize > p { return false; }
+        p = next;
+    }
+    true
+}
+
+fn overwrite_log(size: usize, full: bool, linear: bool) {
+    if !stage38_full_overwrite() { return; }
+    let n = STAGE38_OVERWRITE[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if full {
+        STAGE38_OVERWRITE[1].fetch_add(1, Ordering::Relaxed);
+        STAGE38_OVERWRITE[2].fetch_add(size as u64, Ordering::Relaxed);
+        if linear {
+            STAGE38_OVERWRITE[3].fetch_add(1, Ordering::Relaxed);
+            STAGE38_OVERWRITE[4].fetch_add(size as u64, Ordering::Relaxed);
+        }
+    }
+    if n == 1 || n.is_multiple_of(1024) {
+        let [published, full, old_bytes_skipped, linear, scratch_bytes_skipped] =
+            STAGE38_OVERWRITE.each_ref().map(|v| v.load(Ordering::Relaxed));
+        tracing::info!(published, full, old_bytes_skipped, linear, scratch_bytes_skipped,
+            "stage38 texture overwrite (cumulative publication attempts and bytes)");
+    }
+}
+
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
@@ -314,6 +392,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let n = subresources as usize;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
     let mut rows = vec![0u32; n];
+    let mut row_bytes = [0u64; 1];
+    let query_overwrite = n == 1 && stage38_full_overwrite();
     let mut total = 0u64;
     // SAFETY: out arrays of `n` entries.
     unsafe {
@@ -324,7 +404,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             0,
             Some(footprints.as_mut_ptr()),
             Some(rows.as_mut_ptr()),
-            None,
+            query_overwrite.then(|| row_bytes.as_mut_ptr()),
             Some(&mut total),
         )
     };
@@ -354,7 +434,10 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, size: total, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    let overwrite = if query_overwrite {
+        overwrite(&target.layout, target.ticket.end - target.ticket.at, &footprints, &rows, &row_bytes)
+    } else { Overwrite::Preserve };
+    Some(Back { buffer, size: total, footprints, rows, mips, layout: target.layout, ticket: target.ticket, overwrite })
 }
 
 /// Once a list has run: its copies back land, the latest of each texture
@@ -450,13 +533,23 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
     phase.next("readback: prepare preserved bytes");
     let (at, end) = back.range();
     let size = end - at;
-    tiled.resize(size, 0);
+    // Include the mapping-proof cost in the same timing bucket as the
+    // old preservation read, so A/B comparisons do not hide query time.
+    let (full, linear, ready) = if back.overwrite == Overwrite::Preserve {
+        tiled.resize(size, 0);
+        (false, false, crate::host::time_readback(0, || crate::host::read_into(at as *const u8, tiled)))
+    } else {
+        crate::host::time_readback(0, || {
+            let full = overwrite_destination(at, size);
+            let linear = full && back.overwrite == Overwrite::Linear && stage38_linear_publish();
+            if !linear { tiled.resize(size, 0); }
+            let ready = full || crate::host::read_into(at as *const u8, tiled);
+            (full, linear, ready)
+        })
+    };
+    if !ready { return; }
     let no_write = D3D12_RANGE { Begin: 0, End: 0 };
     let written = if crate::host::stage24b_readback() { Some(&no_write as *const D3D12_RANGE) } else { None };
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::time_readback(0, || crate::host::read_into(at as *const u8, tiled)) {
-        return;
-    }
     phase.next("readback: map completed GPU buffer");
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
@@ -465,43 +558,60 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
             return;
         }
     }
-    phase.next("readback: tile subresources");
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * rows as usize * f.Depth as usize;
-        // SAFETY: the subresource's part of the mapped buffer.
-        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = crate::host::time_readback(1, || back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize)) {
-            // Counted, not said once: a texture that never lands is one the
-            // title's CPU keeps reading stale, after every list that writes it.
-            static UNTILED: AtomicU64 = AtomicU64::new(0);
-            let failed = UNTILED.fetch_add(1, Ordering::Relaxed) + 1;
-            if failed.is_power_of_two() {
-                let d = &back.layout.desc;
-                tracing::warn!(
-                    ?e,
-                    failed,
-                    mip,
-                    slice,
-                    swizzle = d.swizzle.0,
-                    width = d.width,
-                    height = d.height,
-                    element_bytes = d.element_bytes,
-                    "a texture copied back could not be tiled; title memory keeps what it had"
-                );
-            }
-            // SAFETY: mapped above.
+    if linear {
+        // The tight, one-plane linear footprint is already the exact guest
+        // representation. Keep the readback mapped through publication and
+        // avoid both the tiler and intermediate scratch. The recorded total
+        // includes the full pitched footprint, including this range.
+        let offset = back.footprints[0].Offset;
+        if offset.checked_add(size as u64).is_none_or(|end| end > back.size) {
             unsafe { back.buffer.Unmap(0, written) };
             return;
         }
+        phase.next("readback: write guest bytes");
+        let source = unsafe { data.cast::<u8>().add(offset as usize) };
+        crate::host::time_readback(2, || crate::host::copy_mapped(at as *mut u8, source, size, true));
+        unsafe { back.buffer.Unmap(0, written) };
+    } else {
+        phase.next("readback: tile subresources");
+        for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
+            let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let len = pitch * rows as usize * f.Depth as usize;
+            // SAFETY: the subresource's part of the mapped buffer.
+            let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
+            if let Err(e) = crate::host::time_readback(1, || back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize)) {
+                // Counted, not said once: a texture that never lands is one the
+                // title's CPU keeps reading stale, after every list that writes it.
+                static UNTILED: AtomicU64 = AtomicU64::new(0);
+                let failed = UNTILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if failed.is_power_of_two() {
+                    let d = &back.layout.desc;
+                    tracing::warn!(
+                        ?e,
+                        failed,
+                        mip,
+                        slice,
+                        swizzle = d.swizzle.0,
+                        width = d.width,
+                        height = d.height,
+                        element_bytes = d.element_bytes,
+                        "a texture copied back could not be tiled; title memory keeps what it had"
+                    );
+                }
+                // SAFETY: mapped above.
+                unsafe { back.buffer.Unmap(0, written) };
+                return;
+            }
+        }
+        phase.next("readback: unmap completed GPU buffer");
+        // SAFETY: mapped above.
+        unsafe { back.buffer.Unmap(0, written) };
+        phase.next("readback: write guest bytes");
+        crate::host::time_readback(2, || crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true));
     }
-    phase.next("readback: unmap completed GPU buffer");
-    // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, written) };
-    phase.next("readback: write guest bytes");
-    crate::host::time_readback(2, || crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true));
+    overwrite_log(size, full, linear);
     phase.end();
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
@@ -513,6 +623,46 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage38_overwrite_requires_complete_host_footprint_and_allocation() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc { dimension: Dimension::Tex2d, width: 64, height: 64,
+            depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR }).unwrap();
+        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        f.Footprint.Width = 64;
+        f.Footprint.Height = 64;
+        f.Footprint.Depth = 1;
+        f.Footprint.RowPitch = 256;
+        let size = layout.size as usize;
+        assert!(overwrite(&layout, size, &[f], &[64], &[256]) == Overwrite::Linear);
+        assert!(overwrite(&layout, size + 256, &[f], &[64], &[256]) == Overwrite::Preserve);
+        assert!(overwrite(&layout, size, &[f], &[63], &[256]) == Overwrite::Preserve);
+        assert!(overwrite(&layout, size, &[f], &[64], &[252]) == Overwrite::Preserve);
+        assert!(overwrite(&layout, size, &[f,f], &[64,64], &[256,256]) == Overwrite::Preserve);
+        f.Footprint.RowPitch = 512;
+        assert!(overwrite(&layout, size, &[f], &[64], &[256]) == Overwrite::Full);
+        f.Footprint.Depth = 2;
+        assert!(overwrite(&layout, size, &[f], &[64], &[256]) == Overwrite::Preserve);
+    }
+
+    #[test]
+    fn stage38_overwrite_refuses_guarded_and_decommitted_destination() {
+        use windows_sys::Win32::System::Memory::*;
+        // SAFETY: these pages belong exclusively to this test.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            assert!(overwrite_destination(p as usize, 8192));
+            let mut old = 0;
+            assert_ne!(VirtualProtect(p.byte_add(4096), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            assert!(!overwrite_destination(p as usize, 8192));
+            assert_ne!(VirtualProtect(p.byte_add(4096), 4096, PAGE_READWRITE, &mut old), 0);
+            assert_ne!(VirtualFree(p.byte_add(4096), 4096, MEM_DECOMMIT), 0);
+            assert!(!overwrite_destination(p as usize, 8192));
+            assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
+        }
+    }
 
     #[test]
     fn stage37_failed_free_preserves_linear_publication_and_recommit_rejects_old_bytes() {

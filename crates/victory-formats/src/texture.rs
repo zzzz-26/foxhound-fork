@@ -596,6 +596,76 @@ impl Layout {
         }
     }
 
+    /// Does one complete `tile(0, 0)` overwrite the *entire* allocation?
+    /// This is deliberately narrower than addressable(): a successful tile
+    /// can still leave row/block padding, a mip tail or other slices alone.
+    /// No caller may use this to skip reading preserved bytes unless its
+    /// actual copy footprint also matches this complete subresource.
+    pub fn full_overwrite_2d(&self) -> bool {
+        let d = &self.desc;
+        let [m] = self.mips.as_slice() else { return false };
+        if d.dimension != Dimension::Tex2d || d.depth != 1 || d.mips != 1
+            || d.samples != 1 || d.block != 1 || self.slices != 1 || self.thick
+            || !d.element_bytes.is_power_of_two() || d.element_bytes > 16
+            || m.depth != 1 || m.offset != 0 || m.tail.is_some()
+            || m.width != d.width || m.height != d.height
+            || m.width != m.pitch || m.height != m.rows
+            || self.slice_size != self.size
+            || u64::from(m.width) * u64::from(m.height) * u64::from(d.element_bytes) != self.size
+            || self.size == 0 || !self.addressable()
+        { return false; }
+        if d.swizzle == Swizzle::LINEAR { return true; }
+        if let Some(config) = self.render_xor {
+            // This is the fixed 256x256 R32 layout of configure_render_xor.
+            // Verify the actual 16-byte runs used by transfer(), once per
+            // pipe configuration. Equal byte counts alone are not a proof.
+            if (d.width, d.height, d.element_bytes, self.size) != (256, 256, 4, 262144) {
+                return false;
+            }
+            static S: OnceLock<bool> = OnceLock::new();
+            static X: OnceLock<bool> = OnceLock::new();
+            let proof = match config {
+                RenderPipeConfig::Pipes8Packers4 => &S,
+                RenderPipeConfig::Pipes32Packers8 => &X,
+            };
+            return *proof.get_or_init(|| {
+                let mut seen = vec![false; 262144 / 16];
+                for y in 0..256 {
+                    for x in (0..256).step_by(4) {
+                        let at = config.offset(x, y);
+                        if at % 16 != 0 || at >= 262144 || seen[at / 16]
+                            || (1..4).any(|i| config.offset(x + i, y) != at + i * 4)
+                        { return false; }
+                        seen[at / 16] = true;
+                    }
+                }
+                seen.into_iter().all(|v| v)
+            });
+        }
+        // For a plain thin swizzle, spread() makes the axis table from a
+        // bit permutation. Check the basis is disjoint and covers all
+        // address bits in a block. Whole blocks then cover the allocation
+        // exactly: row()/column() add the block index and those bits.
+        let [bw, bh, bz] = self.block;
+        if bz != 1 || !bw.is_power_of_two() || !bh.is_power_of_two()
+            || m.width % bw != 0 || m.height % bh != 0
+            || !self.alignment.is_power_of_two()
+            || u64::from(bw) * u64::from(bh) * u64::from(d.element_bytes) != self.alignment
+            || self.pattern[2].as_slice() != [0]
+        { return false; }
+        let mut mask = u64::from(d.element_bytes - 1);
+        for (axis, count) in [(0, bw), (1, bh)] {
+            let offsets = &self.pattern[axis];
+            if offsets.len() != count as usize || offsets.first() != Some(&0) { return false; }
+            for bit in 0..count.trailing_zeros() {
+                let v = u64::from(offsets[1usize << bit]);
+                if !v.is_power_of_two() || v & mask != 0 { return false; }
+                mask |= v;
+            }
+        }
+        mask == self.alignment - 1
+    }
+
     /// Whether [`Layout::offset`] and the copies work for this layout:
     /// linear, the modes without pipe or bank XOR (single-sampled), and the
     /// one XOR layout [`Layout::configure_render_xor`] takes.
@@ -1147,6 +1217,49 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_overwrite_proof_matches_actual_tiler_and_rejects_padding() {
+        let check = |layout: &Layout| {
+            let m = &layout.mips[0];
+            let pitch = (m.width * layout.desc.element_bytes) as usize + 32;
+            let linear: Vec<_> = (0..pitch * m.height as usize).map(|i| (i.wrapping_mul(37) >> 3) as u8).collect();
+            let mut old = vec![0xa5; layout.size as usize];
+            let mut fresh = vec![0x5a; layout.size as usize];
+            layout.tile(&mut old, 0, 0, &linear, pitch, linear.len()).unwrap();
+            layout.tile(&mut fresh, 0, 0, &linear, pitch, linear.len()).unwrap();
+            assert_eq!(old == fresh, layout.full_overwrite_2d(), "{layout:?}");
+        };
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_256B_S, Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
+            for element_bytes in [1, 2, 4, 8, 16] {
+                let mut d = Desc { dimension: Dimension::Tex2d, width: 256, height: 256,
+                    depth: 1, mips: 1, element_bytes, block: 1, samples: 1, swizzle };
+                let layout = Layout::new(&d).unwrap();
+                assert!(layout.full_overwrite_2d());
+                check(&layout);
+                d.width -= 1;
+                let padded = Layout::new(&d).unwrap();
+                assert!(!padded.full_overwrite_2d());
+                check(&padded);
+                d.width += 1;
+                d.depth = 2;
+                assert!(!Layout::new(&d).unwrap().full_overwrite_2d());
+                d.depth = 1;
+                d.mips = 2;
+                assert!(!Layout::new(&d).unwrap().full_overwrite_2d());
+            }
+        }
+        let mut xor = Layout::new(&Desc { dimension: Dimension::Tex2d, width: 256,
+            height: 256, depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X }).unwrap();
+        assert!(!xor.full_overwrite_2d());
+        for cfg in [RenderPipeConfig::Pipes8Packers4, RenderPipeConfig::Pipes32Packers8] {
+            xor.configure_render_xor(cfg);
+            assert!(xor.full_overwrite_2d());
+            check(&xor);
+        }
+    }
 
     #[test]
     fn render_xor_water_matches_both_consoles_with_padded_rows() {

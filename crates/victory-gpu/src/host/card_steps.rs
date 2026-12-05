@@ -688,6 +688,117 @@ fn choose_layout(places: &mut [Place], gap: usize, compact: bool) -> (Vec<Span>,
     (spans, required, changed)
 }
 
+// A read-only, single-level prelude already has a common visibility
+// point: the actual host resource and its bytes after the admitted
+// refresh. Exact ranges are deduplicated before layout. The old layout
+// isolates every unaligned slot, even if another slot has the same
+// residue and an overlapping immutable range. Repack those views without
+// inventing a cross-list or cross-submission ownership proof.
+fn stage38_snapshot_packing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE38_SNAPSHOT_PACKING"))
+}
+static STAGE38_PACKING: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+// The raw twin and CBV both expose a rounded view. Require the same
+// source prefix to cover the whole rounded view, not just the requested
+// len. Partial/undefined tails are never redirected or relocated.
+// Layout spans are ordered by scratch offset and never overlap.
+fn slot_prefix(p: &Place, places: &[Place], spans: &[Span]) -> Option<u64> {
+    if !p.slot || p.at % 256 != 0 || p.len == 0 || p.len > 65536 { return None; }
+    let i = spans.partition_point(|s| s.at <= p.at).checked_sub(1)?;
+    let s = &spans[i];
+    let delta = p.at.checked_sub(s.at)?;
+    let rounded = (p.len as u64).next_multiple_of(256);
+    if places.get(s.first)?.from != p.from || s.level != p.level
+        || s.src.checked_add(usize::try_from(delta).ok()?) != Some(p.src)
+        || delta.checked_add(p.len as u64)? > s.len as u64
+        || spans.get(i + 1).is_some_and(|next| next.at < p.at + rounded)
+    { return None; }
+    Some((s.len as u64 - delta).min(rounded))
+}
+
+// Remove contained copies independently of unrelated partial CBV views.
+// Do not move surviving spans: a refused slot still observes its original
+// scratch offset and copied bytes. Every redirected view must fit in the
+// original copy AND in the containing copy, including rounded padding.
+fn share_contained_snapshots(places: &mut [Place], spans: &[Span]) -> Option<(Vec<Span>, u64)> {
+    if spans.len() < 2 || places.iter().any(|p| !p.slot || p.level != 0) { return None; }
+    let mut complete = vec![true; spans.len()];
+    let mut owners = Vec::with_capacity(places.len());
+    for p in places.iter() {
+        let i = spans.partition_point(|s| s.at <= p.at).checked_sub(1)?;
+        complete[i] &= slot_prefix(p, places, spans) == Some((p.len as u64).next_multiple_of(256));
+        owners.push(i);
+    }
+    // A resource/level/residue group has one affine source-to-scratch
+    // mapping modulo CBV alignment. Longest first for identical starts.
+    let key = |i: usize| {
+        let s = &spans[i];
+        (places[s.first].from, s.level, (s.src.wrapping_sub(s.at as usize)) & 255)
+    };
+    let mut order: Vec<_> = (0..spans.len()).collect();
+    order.sort_unstable_by_key(|&i| (key(i), spans[i].src, std::cmp::Reverse(spans[i].len)));
+    let mut representative: Option<usize> = None;
+    let mut redirect: Vec<_> = (0..spans.len()).collect();
+    let mut removed = 0;
+    for i in order {
+        let s = &spans[i];
+        if let Some(j) = representative.filter(|&j| key(j) == key(i)) {
+            let t = &spans[j];
+            if complete[i] && t.src <= s.src && s.src + s.len <= t.src + t.len {
+                redirect[i] = j;
+                removed += 1;
+                continue;
+            }
+            if s.src + s.len <= t.src + t.len { continue; }
+        }
+        representative = Some(i);
+    }
+    if removed == 0 { return None; }
+    for (p, i) in places.iter_mut().zip(owners) {
+        if redirect[i] != i {
+            let s = &spans[redirect[i]];
+            p.at = s.at + (p.src - s.src) as u64;
+        }
+    }
+    let kept: Vec<_> = spans.iter().enumerate().filter(|(i, _)| redirect[*i] == *i)
+        .map(|(_, s)| Span { first: s.first, src: s.src, len: s.len, level: s.level, at: s.at }).collect();
+    let need = layout_required(places, &kept);
+    Some((kept, need))
+}
+
+// A candidate may improve at least one of copy-span count, actual copied
+// bytes, or scratch capacity, but never trade a regression in one for an
+// improvement in another. This is stricter than the older compact mode.
+// The actual allocation is rounded by between_capacity below.
+fn repack_snapshots(places: &mut [Place], old: &[Span], required: u64, gap: usize)
+    -> Option<(Vec<Span>, u64)> {
+    if places.len() < 2 || gap == 0 || places.iter().any(|p| !p.slot || p.level != 0 || p.len > 65536)
+        || !places.iter().any(|p| p.src % 256 != 0) { return None; }
+    let mut packed = places.to_vec();
+    // Limit gap copying for the new residue grouping. Exact same-residue
+    // overlapping/adjacent ranges are still combined; no 16KiB hole is
+    // copied just to remove a command. Preserve baseline padding below.
+    let candidate = lay_out_residues(&mut packed, gap.min(256));
+    let need = layout_required(&packed, &candidate);
+    let (old_bytes, new_bytes) = (layout_bytes(old), layout_bytes(&candidate));
+    if candidate.len() > old.len() || new_bytes > old_bytes || need > required
+        || (candidate.len() == old.len() && new_bytes == old_bytes && need == required)
+    { return None; }
+    if places.iter().zip(&packed).any(|(a,b)| {
+        match (slot_prefix(a, places, old), slot_prefix(b, &packed, &candidate)) {
+            (Some(x), Some(y)) => {
+                let rounded = (a.len as u64).next_multiple_of(256);
+                x != rounded || y != rounded
+            }
+            _ => true,
+        }
+    }) { return None; }
+    places.copy_from_slice(&packed);
+    Some((candidate, need))
+}
+
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
 #[derive(Clone)]
@@ -2400,7 +2511,35 @@ impl Host {
                 read_at[op.at as usize].slot = true;
             }
         }
-        let (read_spans, end, compacted) = choose_layout(&mut read_at, join_gap(), compact_layout());
+        let gap = join_gap();
+        let (mut read_spans, mut end, compacted) = choose_layout(&mut read_at, gap, compact_layout());
+        // No copy destination, forwarded version, or unknown dependency
+        // may enter this path. Each descriptor keeps its original op and
+        // lifetime; only the immutable prelude storage layout changes.
+        let mut stage38_saved = None;
+        if stage38_snapshot_packing() && version_offsets.is_empty()
+            && forwarded.is_empty() && scratch.is_empty()
+            && ops.iter().all(|op| op.level == 0 && matches!(op.to, To::Slot(..)))
+            && (gap == 0 || read_at.iter().any(|p| p.src % 256 != 0))
+        {
+            STAGE38_PACKING[0].fetch_add(1, Ordering::Relaxed);
+            let original = (read_spans.len(), layout_bytes(&read_spans), end);
+            if let Some((packed, need)) = share_contained_snapshots(&mut read_at, &read_spans) {
+                read_spans = packed;
+                end = need;
+            }
+            if let Some((packed, need)) = repack_snapshots(&mut read_at, &read_spans, end, gap) {
+                read_spans = packed;
+                end = need;
+            }
+            let saved = between_capacity(original.2, sized_between()).unwrap_or(original.2)
+                .saturating_sub(between_capacity(end, sized_between()).unwrap_or(end));
+            let removed = original.0 - read_spans.len();
+            let bytes = original.1 - layout_bytes(&read_spans);
+            if removed != 0 || bytes != 0 || end < original.2 {
+                stage38_saved = Some((removed as u64, bytes, saved));
+            }
+        }
         if end > BETWEEN {
             return Err("too much at once");
         }
@@ -2411,6 +2550,12 @@ impl Host {
         let Some(mut own) = self.own_list(end) else {
             return Err("no host list or buffer for it");
         };
+        if let Some((spans, bytes, capacity)) = stage38_saved {
+            STAGE38_PACKING[1].fetch_add(1, Ordering::Relaxed);
+            STAGE38_PACKING[2].fetch_add(spans, Ordering::Relaxed);
+            STAGE38_PACKING[3].fetch_add(bytes, Ordering::Relaxed);
+            STAGE38_PACKING[4].fetch_add(capacity, Ordering::Relaxed);
+        }
         READS.fetch_add(read_spans.len() as u64, Ordering::Relaxed);
         if sized_between() || compact_layout() || batch_slots() {
             BETWEEN_REQUIRED.fetch_add(end, Ordering::Relaxed);
@@ -2647,6 +2792,12 @@ pub(super) fn log(frames: f64) {
         let [original, emitted, joined_bytes] = STAGE27_NATIVE_COPIES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
         tracing::info!(original, emitted, joined_bytes, "stage27 native step copy coalescing (interval counts)");
     }
+    if stage38_snapshot_packing() {
+        let [plans, packed, spans_avoided, copied_bytes_avoided, scratch_capacity_avoided] =
+            STAGE38_PACKING.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(plans, packed, spans_avoided, copied_bytes_avoided, scratch_capacity_avoided,
+            "stage38 immutable snapshot packing (cumulative selected layouts)");
+    }
     if stage34_versions_on() {
         let [plans, copies, fills, forwarded_copies, forwarded_slots, bytes, places_removed] =
             VERSION_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
@@ -2881,6 +3032,51 @@ mod tests {
         assert_eq!(compact.len(), 1);
         assert_eq!(need, 4096);
         laid_out_right(&places, &compact);
+    }
+
+    #[test]
+    fn stage38_contained_reuse_preserves_unrelated_partial_view() {
+        let mut p = vec![place(7, 0x1010, 1024, 0, true), place(7, 0x1110, 256, 0, true),
+            place(8, 0x1110, 256, 0, true), place(9, 0x2000, 300, 0, true)];
+        let old = lay_out(&mut p, 16384);
+        let partial = p[3].at;
+        let (new, _) = share_contained_snapshots(&mut p, &old).unwrap();
+        assert_eq!(old.len() - new.len(), 1);
+        assert_eq!(layout_bytes(&old) - layout_bytes(&new), 256);
+        assert_eq!(p[1].at, p[0].at + 256);
+        assert_eq!(p[3].at, partial);
+        laid_out_right(&p, &new);
+    }
+
+    #[test]
+    fn stage38_packing_reuses_overlapping_unaligned_immutable_ranges() {
+        let mut p = vec![place(7, 0x1010, 512, 0, true), place(7, 0x1110, 512, 0, true),
+            place(7, 0x1210, 512, 0, true)];
+        let old = lay_out(&mut p, 16384);
+        let required = layout_required(&p, &old);
+        assert_eq!(old.len(), 3);
+        let (new, need) = repack_snapshots(&mut p, &old, required, 16384).unwrap();
+        assert_eq!(new.len(), 1);
+        assert_eq!(layout_bytes(&old) - layout_bytes(&new), 512);
+        assert_eq!(need, 1024);
+        laid_out_right(&p, &new);
+    }
+
+    #[test]
+    fn stage38_packing_preserves_view_tail_and_separates_resources_and_levels() {
+        let mut p = vec![place(7, 0x1010, 300, 0, true), place(7, 0x1110, 256, 0, true)];
+        let old = lay_out(&mut p, 16384);
+        let need = layout_required(&p, &old);
+        assert!(repack_snapshots(&mut p, &old, need, 16384).is_none(), "old CBV tail would change");
+        let mut p = vec![place(7, 0x1010, 512, 0, true), place(8, 0x1110, 512, 0, true)];
+        let old = lay_out(&mut p, 16384);
+        let need = layout_required(&p, &old);
+        assert!(repack_snapshots(&mut p, &old, need, 16384).is_none());
+        p[1].from = 7;
+        p[1].level = 1;
+        let old = lay_out(&mut p, 16384);
+        let need = layout_required(&p, &old);
+        assert!(repack_snapshots(&mut p, &old, need, 16384).is_none());
     }
 
     #[test]

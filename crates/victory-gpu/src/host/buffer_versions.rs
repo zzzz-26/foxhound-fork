@@ -60,6 +60,20 @@ impl Ledger {
 
     pub fn read(&self, range: Range, level: u32, slot: bool) -> Option<Snapshot> {
         let v = self.entries.iter().rev().find(|v| v.dest.contains(range))?;
+        Self::snapshot(v, range, level, slot)
+    }
+
+    // Native recordings append only immutable copies of the current
+    // producer version. A short recent snapshot can fail the rounded
+    // view check while an older, larger snapshot remains valid. Writes
+    // invalidate all conflicting entries, not just the newest one.
+    // Keep the multi-level forwarding policy unchanged.
+    pub fn read_native_compatible(&self, range: Range) -> Option<Snapshot> {
+        self.entries.iter().rev().filter(|v| v.level == 0 && v.dest.contains(range))
+            .find_map(|v| Self::snapshot(v, range, 1, true))
+    }
+
+    fn snapshot(v: &Version, range: Range, level: u32, slot: bool) -> Option<Snapshot> {
         if v.level >= level { return None; }
         let len = range.end.checked_sub(range.start)?;
         let offset = v.source.offset.checked_add(range.start - v.dest.start)?;
@@ -137,6 +151,19 @@ mod tests {
         assert!(l.read(r(1, 100, 256), 1, true).is_some());
         assert!(l.read(r(1, 101, 299), 1, false).is_some());
         assert!(Range::new(1, 1, usize::MAX, 1).is_none());
+    }
+
+    #[test]
+    fn stage38_native_search_can_use_an_older_complete_view() {
+        let mut l = Ledger::default();
+        l.remember(r(1, 1024, 512), s(0, 512), 0);
+        l.remember(r(1, 1024, 300), s(1, 300), 0);
+        assert!(l.read(r(1, 1024, 288), 1, true).is_none());
+        assert_eq!(l.read_native_compatible(r(1, 1024, 288)), Some(s(0, 512)));
+        l.invalidate(r(1, 1200, 1));
+        assert!(l.read_native_compatible(r(1, 1024, 288)).is_none());
+        l.remember(r(1, 1024, 512), s(0, 512), 1);
+        assert!(l.read_native_compatible(r(1, 1024, 288)).is_none());
     }
 
     #[test]

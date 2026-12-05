@@ -57,6 +57,12 @@ fn stage36_native_provenance() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE36_NATIVE_PROVENANCE"))
 }
+fn stage38_native_range_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE38_NATIVE_RANGE_REUSE"))
+}
+// Count existing exact reuse separately from the new compatible search.
+static STAGE38_NATIVE_REUSE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static STAGE36_NATIVE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static STAGE35_REJECT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NATIVE_VERSIONS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -78,6 +84,12 @@ pub(super) fn log_ordered() {
     if stage36_native_provenance() {
         let [legacy, gpu_only, refused, hits] = STAGE36_NATIVE.each_ref().map(|n| n.load(Ordering::Relaxed));
         tracing::info!(legacy, gpu_only, refused, hits, "stage36 native snapshot domain (cumulative)");
+    }
+    if stage38_native_range_reuse() {
+        let [exact_hits, compatible_hits, compatible_bytes] =
+            STAGE38_NATIVE_REUSE.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(exact_hits, compatible_hits, compatible_bytes,
+            "stage38 native immutable reuse (cumulative; exact hits are preexisting)");
     }
     let [candidates, copies, bytes, local, nonlocal, reused] = ORDERED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     tracing::info!(candidates, copies, bytes, local, nonlocal, reused, "stage14 native constant copies");
@@ -213,6 +225,7 @@ impl HostList {
         if let Some(&(i,offset)) = d.ordered_filled.get(&(at,bytes)) {
             let b = &d.ordered_constants[i].0;
             ORDERED[5].fetch_add(1, Ordering::Relaxed);
+            if stage38_native_range_reuse() { STAGE38_NATIVE_REUSE[0].fetch_add(1, Ordering::Relaxed); }
             return Some((b.clone(),unsafe { b.GetGPUVirtualAddress() } + offset));
         }
         let versions_on = stage34_native_versions();
@@ -233,13 +246,22 @@ impl HostList {
         }
         if let Some(range) = version_range {
             NATIVE_VERSIONS[0].fetch_add(1, Ordering::Relaxed);
-            if let Some(s) = d.ordered_versions.read(range, 1, true)
+            let original = d.ordered_versions.read(range, 1, true);
+            let snapshot = original.or_else(|| {
+                if stage38_native_range_reuse() { d.ordered_versions.read_native_compatible(range) }
+                else { None }
+            });
+            if let Some(s) = snapshot
                 && let Some((b, used, _)) = d.ordered_constants.get(s.place)
                 && s.capacity as u64 <= *used
             {
                 // The arena belongs to this recording and is append-only.
                 // The original copy/barrier is earlier in this same list.
                 // Replaying the recording recreates the snapshot in order.
+                if original.is_none() {
+                    STAGE38_NATIVE_REUSE[1].fetch_add(1, Ordering::Relaxed);
+                    STAGE38_NATIVE_REUSE[2].fetch_add(len, Ordering::Relaxed);
+                }
                 NATIVE_VERSIONS[1].fetch_add(1, Ordering::Relaxed);
                 if stage36_native_provenance() && !legacy_source { STAGE36_NATIVE[3].fetch_add(1, Ordering::Relaxed); }
                 NATIVE_VERSIONS[2].fetch_add(len, Ordering::Relaxed);
