@@ -1533,8 +1533,25 @@ fn framegen_reserve_of(budget: u64) -> u64 {
     (budget / 16).clamp(256 << 20, 512 << 20)
 }
 
+/// Optional proactive headroom for an active upscaler; no change when disabled.
+fn stage48_upscale_reserve(base: u64, upscaling: bool, mb: u64) -> u64 {
+    if !upscaling { return 0; }
+    mb.min(2048).saturating_mul(1 << 20).min(base / 8)
+}
+
+#[test]
+fn stage48_upscale_reserve_bounds_and_preserves_shed() {
+    let m = 1 << 20;
+    assert_eq!(stage48_upscale_reserve(10_000*m,true,512),512*m);
+    assert_eq!(stage48_upscale_reserve(4096*m,true,1024),512*m);
+    assert_eq!(stage48_upscale_reserve(10_000*m,false,512),0);
+    assert_eq!(stage48_upscale_reserve(10_000*m,true,u64::MAX),1250*m);
+    assert_eq!(budget_after(8192*m,512*m,256*m),(7424*m,false));
+    assert_eq!(budget_after(8192*m,512*m,2048*m),(6144*m,true));
+}
+
 /// The budget planned with, from the system's (or the limit's) `base`, less
-/// frame generation's share `reserve` and what DLSS's failures took off it
+/// upscaler and frame generation share `reserve` and what DLSS's failures took off it
 /// (`shed`), the two together a quarter of `base` at most; and whether that
 /// quarter held them. Each alone took up to 512 and 2,048 MB, so on an 8 GB
 /// card (a budget of 7.2 GB) textures could keep under 4.7 GB of it.
@@ -15377,6 +15394,8 @@ impl Meter {
         residency_batch::line();
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
+        crate::watch::stage48_hint_line();
+        crate::watch::stage49_guard_line();
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
@@ -17175,12 +17194,26 @@ impl Host {
         // (Lower by what DLSS's failures took off it: with frame generation's share, a
         // quarter of the budget at most.)
         let shed = DLSS_SHED.load(Ordering::Relaxed);
+        static UPSCALE_MB: OnceLock<u64> = OnceLock::new();
+        let upscale = stage48_upscale_reserve(base, crate::streamline::upscaling(),
+            *UPSCALE_MB.get_or_init(|| std::env::var("VICTORY_STAGE48_UPSCALE_RESERVE_MB").ok()
+                .and_then(|v| v.trim().parse().ok()).unwrap_or(0)));
+        let reserve = reserve.saturating_add(upscale);
         let (budget, held) = budget_after(base, reserve, shed);
+        if upscale != 0 {
+            static LAST_RESERVE: AtomicU64 = AtomicU64::new(u64::MAX);
+            let bucket = (budget >> 28) | ((upscale >> 26) << 32);
+            if LAST_RESERVE.swap(bucket, Ordering::Relaxed) != bucket {
+                tracing::info!(raw_budget_mib=own.Budget>>20,planned_budget_mib=budget>>20,
+                    usage_mib=own.CurrentUsage>>20,upscale_reserve_mib=upscale>>20,
+                    shed_mib=shed>>20,"stage48 proactive upscaler headroom (planning, not physical reservation)");
+            }
+        }
         if held {
             static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
             if SAID.swap(shed, Ordering::Relaxed) != shed {
                 tracing::info!(
-                    "the card's budget is taken {} MB lower, a quarter of its {} MB, not the {} MB of frame generation's share and DLSS's failures together",
+                    "the card's budget is taken {} MB lower, a quarter of its {} MB, not the {} MB of presentation reserves and DLSS's failures together",
                     (base - budget) >> 20,
                     base >> 20,
                     (reserve + shed) >> 20

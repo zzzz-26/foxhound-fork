@@ -964,7 +964,7 @@ extern "system" fn material_param_set(material: usize, param: usize, source: usi
     if !heapfeed::on() {
         return original(material, param, source, size);
     }
-    let _setting = Setting::new(material);
+    let _setting = heapfeed::material_ordering().then(|| Setting::new(material));
     let result = original(material, param, source, size);
     // A byte, in the low byte of its register.
     let param = param & 0xff;
@@ -1031,7 +1031,7 @@ extern "system" fn material_texture_set(material: usize, slot: usize) -> u64 {
     if !heapfeed::on() {
         return original(material, slot);
     }
-    let setting = Setting::new(material);
+    let setting = heapfeed::material_ordering().then(|| Setting::new(material));
     let result = original(material, slot);
     material_written(material, false, true);
     drop(setting);
@@ -1047,7 +1047,7 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
     if !heapfeed::on() {
         return original(material);
     }
-    let setting = Setting::new(material);
+    let setting = heapfeed::material_ordering().then(|| Setting::new(material));
     let result = original(material);
     material_written(material, false, true);
     drop(setting);
@@ -1100,9 +1100,11 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         }
     }
     let result = original(material, ctx, descriptor);
-    fence(Ordering::SeqCst);
-    if SETTING.load(Ordering::Relaxed) != 0 {
-        setters_done(material);
+    if heapfeed::material_ordering() {
+        fence(Ordering::SeqCst);
+        if SETTING.load(Ordering::Relaxed) != 0 {
+            setters_done(material);
+        }
     }
     result
 }
@@ -1338,5 +1340,5 @@ pub fn heap_events(blake3_hex: &str, base: usize, size: usize) {
         }
     }
     heapfeed::hooked();
-    tracing::info!("stage47 heap audit: all 17 hooks installed; ordinary refresh and ownership unchanged");
+    tracing::info!("stage48 heap audit: all 17 hooks installed; ordinary refresh and ownership unchanged");
 }

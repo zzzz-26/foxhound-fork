@@ -17,7 +17,7 @@
 
 #[cfg(windows)]
 mod ahead;
-#[cfg(any(all(windows, feature = "diagnostics"), test))]
+#[cfg(any(windows, test))]
 pub mod heapfeed_audit;
 #[cfg(any(windows, test))]
 mod memory_admission;

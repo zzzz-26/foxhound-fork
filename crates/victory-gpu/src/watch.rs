@@ -84,7 +84,6 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        #[cfg(feature = "diagnostics")]
         crate::heapfeed_audit::observed(page, parts);
         self.latest_write = self.latest_write.max(now);
         if version_refresh() {
@@ -1295,11 +1294,14 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    asked_into_after(start,end,0,out)
+}
+pub(crate) fn asked_into_after(start: usize, end: usize, after: u64, out: &mut Vec<(usize,u64)>) -> Option<u64> {
     out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
     j.ahead_contains(first, last).then(|| {
-        j.written_in_into(first, last, out);
+        j.written_after_into(first, last, after, out);
         j.ahead_asked
     })
 }
@@ -1573,6 +1575,12 @@ pub(crate) fn nothing_new_min(j: &JournalRead, start: usize, end: usize, min_tak
     let j = &*j.0;
     if !known && !j.ahead_contains(first, last) {
         return false;
+    }
+    static MIN_EPOCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *MIN_EPOCH.get_or_init(|| crate::switch::on("VICTORY_STAGE48_MIN_EPOCH"))
+        && min_taken != 0 && last.saturating_sub(first) >= 32 && refresh_epoch()
+        && epoch_clean(&j.epochs, first, last, min_taken) {
+        return true;
     }
     if last.saturating_sub(first) <= 8 {
         for page in first..last {
@@ -2708,6 +2716,14 @@ impl Blocks {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
 
+    /// Word-level full coverage, equivalent to counting every member.
+    fn covers(&self, first: usize, last: usize) -> bool {
+        (first / 64..last.div_ceil(64)).all(|word| {
+            let mask = in_word(word * 64, first, last);
+            self.word(word) & mask == mask
+        })
+    }
+
     /// Whether it was not there.
     fn insert(&mut self, block: usize) -> bool {
         let piece = self.0.entry(block / Blocks::IN_PIECE).or_insert_with(|| Box::new([0; Blocks::WORDS]));
@@ -3291,7 +3307,11 @@ fn guard_locked(
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         // (Pages opened by faults, `PARTLY`, are told and guarded again below.)
-        if g.clean.range(first..last).count() == last - first
+        static WORD_PROOF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let clean = if *WORD_PROOF.get_or_init(|| crate::switch::on("VICTORY_STAGE48_GUARD_WORD_PROOF")) {
+            g.clean.covers(first,last)
+        } else { g.clean.range(first..last).count() == last-first };
+        if clean
             && !BESIDE.any(first, last)
             && !unsettled(first, last)
             && !PARTLY.any(first, last)
@@ -3441,24 +3461,157 @@ fn guard_batch() -> bool {
 ///
 /// Nothing is seen later than before: each range is guarded as [`guard`] guards it, with the range
 /// held ([`Askings`]) until its pages are noted and published, as [`writes`] holds it.
+fn stage48_narrow_guard(first: usize, last: usize, hints: &[(usize,usize)],
+    mut clean: impl FnMut(usize,usize)->bool) -> Option<Vec<(usize,usize)>> {
+    if hints.is_empty() || first >= last { return None; }
+    let mut at = first;
+    let mut needed = Vec::new();
+    for &(a,b) in hints {
+        if a < at || a >= b || b > last { return None; }
+        if at < a && !clean(at,a) { return None; }
+        if !clean(a,b) { needed.push((a,b)); }
+        at = b;
+    }
+    if at < last && !clean(at,last) { return None; }
+    Some(needed)
+}
+
+static STAGE48_HINT_GUARDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) };6];
+pub(crate) fn stage48_hint_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [plans,blocks,selected,fallback,candidates,rejected] = STAGE48_HINT_GUARDS.each_ref().map(|v|v.load(Relaxed));
+    let [hint_intervals,hint_block_instances] = crate::heapfeed_audit::hint_stats();
+    if hint_intervals != 0 || candidates != 0 {
+        tracing::info!(plans,blocks,selected,fallback,candidates,rejected,hint_intervals,hint_block_instances,
+            "stage48 announcement guard plans (cumulative; ordinary refresh revalidates)");
+    }
+}
+
+fn stage48_guard_pieces(pieces: &mut Vec<(usize,usize)>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::heapfeed_audit::on() || !crate::heapfeed_audit::hints_on() { return; }
+    let mut narrowed = Vec::with_capacity(pieces.len());
+    for &(first,last) in pieces.iter() {
+        if last.saturating_sub(first) < (32<<20)/PAGE || last > (1usize<<32)/PAGE {
+            narrowed.push((first,last)); continue;
+        }
+        STAGE48_HINT_GUARDS[4].fetch_add(1,Relaxed);
+        let Some(hints) = crate::heapfeed_audit::hint_runs(first,last) else {
+            STAGE48_HINT_GUARDS[5].fetch_add(1,Relaxed);
+            narrowed.push((first,last)); continue;
+        };
+        match stage48_narrow_guard(first,last,&hints,|a,b| published(a*PAGE,b*PAGE)) {
+            Some(runs) => {
+                STAGE48_HINT_GUARDS[0].fetch_add(1,Relaxed);
+                STAGE48_HINT_GUARDS[1].fetch_add((last-first) as u64,Relaxed);
+                STAGE48_HINT_GUARDS[2].fetch_add(runs.iter().map(|(a,b)|(b-a) as u64).sum(),Relaxed);
+                narrowed.extend(runs);
+            }
+            None => { STAGE48_HINT_GUARDS[3].fetch_add(1,Relaxed); narrowed.push((first,last)); }
+        }
+    }
+    *pieces = narrowed;
+}
+
+// Stage49: plan once per unique guarded address interval, directly from the
+// existing publication bitmap. Announcements may still schedule work, but
+// an omitted hint cannot hide a dirty/unpublished block. This is only an
+// ahead pass; ordinary refresh must still revalidate publication.
+fn stage49_direct_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE49_DIRECT_GUARD"))
+}
+const STAGE49_MAX_RUNS: usize = 128;
+fn stage49_uncertain_runs(first: usize, last: usize, mut clean: impl FnMut(usize) -> u64)
+    -> Option<Vec<(usize, usize)>> {
+    if first >= last { return Some(Vec::new()); }
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut selected = 0usize;
+    for w in first / 64..last.div_ceil(64) {
+        let base = w * 64;
+        let mut bits = !clean(w) & in_word(base, first, last);
+        while bits != 0 {
+            let low = bits.trailing_zeros() as usize;
+            let end = low + (bits >> low).trailing_ones() as usize;
+            bits &= !in_word(base, base + low, base + end);
+            selected += end - low;
+            if selected > (last-first)/2 { return None; }
+            if let Some(tail) = out.last_mut() && tail.1 == base + low {
+                tail.1 = base + end;
+            } else {
+                if out.len() == STAGE49_MAX_RUNS { return None; }
+                out.push((base + low, base + end));
+            }
+        }
+    }
+    Some(out)
+}
+static STAGE49_GUARD: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+fn stage49_guard_pieces(pieces: Vec<(usize,usize)>) -> Vec<(usize,usize)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Only after the old eligibility filters. The old pass also merges
+    // these ranges before taking Askings and protecting blocks.
+    let before = pieces.len();
+    let blocks = merged(pieces);
+    STAGE49_GUARD[0].fetch_add((before-blocks.len()) as u64, Relaxed);
+    let mut out = Vec::with_capacity(blocks.len());
+    for (first,last) in blocks {
+        if last-first < (4<<20)/PAGE {
+            out.push((first,last)); continue;
+        }
+        STAGE49_GUARD[1].fetch_add(1, Relaxed);
+        // Same ordering as published(): read the publication first, then
+        // the bits for writes beside the guard and partially opened pages.
+        match stage49_uncertain_runs(first,last, |w| PUBLISHED.word(w) & !BESIDE.word(w) & !PARTLY.word(w)) {
+            Some(runs) => {
+                STAGE49_GUARD[2].fetch_add(1, Relaxed);
+                STAGE49_GUARD[3].fetch_add((last-first) as u64, Relaxed);
+                STAGE49_GUARD[4].fetch_add(runs.iter().map(|(a,b)|(b-a) as u64).sum(),Relaxed);
+                out.extend(runs);
+            }
+            None => {
+                STAGE49_GUARD[5].fetch_add(1,Relaxed);
+                out.push((first,last));
+            }
+        }
+    }
+    out
+}
+pub(crate) fn stage49_guard_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [merged_ranges,candidates,plans,blocks,selected,fallback,duplicate_ranges] = STAGE49_GUARD.each_ref().map(|v|v.load(Relaxed));
+    if candidates != 0 || duplicate_ranges != 0 { tracing::info!(merged_ranges,candidates,plans,blocks,selected,fallback,duplicate_ranges,
+        "stage49 unique publication guard plans (cumulative; ordinary refresh revalidates)"); }
+}
+
 pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !guard_batch() || !light() || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) {
         return;
     }
+    let direct = stage49_direct_guard();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .filter(|r| r.0 < r.1 && (direct || !published(r.0, r.1)))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
+    if direct {
+        let before=pieces.len();
+        pieces.sort_unstable();
+        pieces.dedup();
+        STAGE49_GUARD[6].fetch_add((before-pieces.len()) as u64,std::sync::atomic::Ordering::Relaxed);
+        pieces.retain(|&(a,b)| !published(a*PAGE,b.saturating_mul(PAGE)));
+    }
     {
         // What the kernel answered stands in the journal.
         let j = journal();
         pieces.retain(|&(first, last)| !j.ahead_contains(first, last));
     }
-    if pieces.len() < 2 {
-        return;
-    }
+    let single_hint = pieces.len() == 1 && {
+        if direct { pieces[0].1 - pieces[0].0 >= (4<<20)/PAGE }
+        else { crate::heapfeed_audit::hint_runs(pieces[0].0,pieces[0].1).is_some() }
+    };
+    if pieces.len() < 2 && !single_hint { return; }
     // As [`writes`]: a lazy view is none to Windows yet.
     if soft().is_none() {
         for &(first, last) in &pieces {
@@ -3471,9 +3624,14 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
         let g = guards_timed();
         pieces.retain(|&(first, _)| PROTECTED.any(first, first + 1) || g.protected.contains(first) || g.absent.contains(first));
     }
-    if pieces.len() < 2 {
-        return;
-    }
+    if pieces.len() < 2 && !(pieces.len() == 1 && (single_hint || (direct && pieces[0].1-pieces[0].0 >= (4<<20)/PAGE))) { return; }
+    let single_before = (pieces.len() == 1).then(|| pieces[0]);
+    // Narrow only the speculative guard pass, not the authoritative
+    // refresh. A write/remap after this proof clears publication and
+    // ordinary writes_into_after will guard it normally.
+    if direct { pieces = stage49_guard_pieces(pieces); }
+    else { stage48_guard_pieces(&mut pieces); }
+    if pieces.is_empty() || single_before.is_some_and(|r| pieces.len() == 1 && pieces[0] == r) { return; }
     let blocks = merged(pieces);
     let _held = Askings::hold_or_all(blocks.clone());
     let mut written = Vec::new();
@@ -7512,5 +7670,94 @@ fn stage19_dense_tracked_matches_sparse() {
         assert_eq!(a.get(page), b.get(page));
         if seed & 1 == 0 { a.set(page, serial); b.set(page, serial); }
         assert_eq!(a.get(page), b.get(page));
+    }
+}
+
+#[cfg(test)]
+mod stage48_guard_tests {
+    use super::*;
+    #[test]
+    fn stage48_word_proof_matches_membership() {
+        let mut blocks=Blocks::new();
+        for p in 9..1003 { if p%71!=0 { blocks.insert(p); } }
+        for a in (0..1100).step_by(7) {
+            for b in (a..1100).step_by(19) {
+                assert_eq!(blocks.covers(a,b),blocks.range(a..b).count()==b-a);
+            }
+        }
+    }
+    #[test]
+    #[ignore]
+    fn stage48_guard_word_costs() {
+        const N: usize = (174<<20)/PAGE;
+        let mut blocks=Blocks::new(); blocks.insert_all(0..N);
+        for missing in [false,true] {
+            if missing { blocks.remove(N/2); }
+            let began=std::time::Instant::now();
+            for _ in 0..10_000 { assert_eq!(std::hint::black_box(&blocks).range(0..N).count()==N,!missing); }
+            let old_us=began.elapsed().as_micros();
+            let began=std::time::Instant::now();
+            for _ in 0..10_000 { assert_eq!(std::hint::black_box(&blocks).covers(0,N),!missing); }
+            println!("STAGE48_GUARD blocks={N} missing={missing} iterations=10000 old_us={old_us} word_us={}",began.elapsed().as_micros());
+        }
+    }
+    #[test]
+    fn stage48_missing_announcement_requires_full_fallback() {
+        let hints=[(10,12),(18,19)];
+        let clean=|a,b| !(a<12 && b>10 || a<19 && b>18);
+        assert_eq!(stage48_narrow_guard(0,32,&hints,clean),Some(hints.to_vec()));
+        assert_eq!(stage48_narrow_guard(0,32,&hints,|a,b|clean(a,b) && !(a<=15 && 15<b)),None);
+        assert_eq!(stage48_narrow_guard(0,32,&[(10,12),(11,15)],|_,_|true),None);
+        assert_eq!(stage48_narrow_guard(0,32,&hints,|_,_|true),Some(vec![]));
+    }
+}
+
+#[cfg(test)]
+mod stage49_guard_tests {
+    use super::*;
+    #[test]
+    fn stage49_publication_runs_match_block_oracle() {
+        for first in [0usize,1,19,63,64,91] {
+            for last in [128usize,179,256,321,1024] {
+                for stride in [3usize,7,13,61] {
+                    let dirty=|b:usize| b%stride == 0;
+                    let word=|w:usize| (0..64).fold(0u64,|m,i| m | (u64::from(!dirty(w*64+i))<<i));
+                    let expected:Vec<_>=(first..last).filter(|&b|dirty(b)).collect();
+                    if let Some(runs)=stage49_uncertain_runs(first,last,word) {
+                        assert_eq!(runs.iter().flat_map(|&(a,b)|a..b).collect::<Vec<_>>(),expected);
+                    } else { assert!(expected.len()>(last-first)/2 || expected.len()>STAGE49_MAX_RUNS); }
+                }
+            }
+        }
+        assert_eq!(stage49_uncertain_runs(1,1024,|_|u64::MAX),Some(vec![]));
+        assert_eq!(stage49_uncertain_runs(1,1024,|_|0),None);
+        assert_eq!(stage49_uncertain_runs(31,97,|w|if w==0 {u64::MAX ^ (3u64<<62)} else {u64::MAX ^ 3}),Some(vec![(62,66)]));
+    }
+    #[test]
+    #[ignore]
+    fn stage49_publication_plan_costs() {
+        use std::hint::black_box;
+        let last=(174<<20)/PAGE;
+        for stride in [8usize,16,64,256] {
+            let bits:Vec<u64>=(0..last.div_ceil(64)).map(|w| (0..64).fold(0u64,|m,i|m|(u64::from((w*64+i)%stride!=0)<<i))).collect();
+            for direct in [false,true,true,false] {
+                let start=std::time::Instant::now(); let mut covered=0usize;
+                for _ in 0..1000 {
+                    if direct { covered+=black_box(stage49_uncertain_runs(0,last,|w|bits[w])).map_or(last,|r|r.iter().map(|(a,b)|b-a).sum()); }
+                    else {
+                        let mut runs:Vec<(usize,usize)>=Vec::new(); let mut selected=0;
+                        for b in 0..last {
+                            if bits[b/64]&(1u64<<(b%64))!=0 { continue; }
+                            selected+=1;
+                            if let Some(tail)=runs.last_mut() && tail.1==b { tail.1=b+1; }
+                            else { runs.push((b,b+1)); }
+                            if runs.len()>STAGE49_MAX_RUNS || selected>last/2 { break; }
+                        }
+                        covered+=black_box(if runs.len()>STAGE49_MAX_RUNS || selected>last/2 {last} else {selected});
+                    }
+                }
+                println!("STAGE49_PUBLICATION,stride={stride},direct={direct},blocks={covered},us={}",start.elapsed().as_micros());
+            }
+        }
     }
 }

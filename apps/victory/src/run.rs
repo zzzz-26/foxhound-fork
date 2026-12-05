@@ -1,7 +1,7 @@
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 #[path = "run/heap_event_table.rs"]
 mod heap_event_table;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 #[path = "run/heap_events.rs"]
 mod heap_events;
 use std::path::Path;
@@ -617,7 +617,7 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     heap_events::heap_events(hash.as_str(), image.base(), image.info().size_of_image as usize);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };

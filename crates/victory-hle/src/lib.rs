@@ -163,5 +163,5 @@ mod tests {
     }
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use victory_gpu::heapfeed_audit;

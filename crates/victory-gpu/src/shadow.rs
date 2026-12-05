@@ -41,6 +41,9 @@ struct Copied {
     // A previous exact clean-range proof, with the journal mutation serial.
     // Never used without repeating the pending-write and publication checks.
     proof: Option<(usize, usize, u64)>,
+    // Cached lower bounds on the actual per-page stamps, not the two
+    // partial-range certificates. None is invalidated/recomputed lazily.
+    stage49_floors: Vec<Option<u64>>,
 }
 
 impl Copied {
@@ -48,10 +51,61 @@ impl Copied {
         if let Some(at) = self.pages.get_mut(idx) {
             if *at == 0 && now != 0 {
                 self.unfilled = self.unfilled.saturating_sub(1);
+            } else if *at != 0 && now == 0 {
+                self.unfilled += 1;
+            }
+            if let Some(floor) = self.stage49_floors.get_mut(idx / STAGE49_FLOOR_PAGES) {
+                if let Some(min) = *floor {
+                    if now < min { *floor = Some(now); }
+                    else if *at == min && now > min { *floor = None; }
+                }
             }
             *at = now;
         }
     }
+    // The whole-region minimum may be lower than the exact range minimum;
+    // that only loses filtering opportunities. Never infer an unfilled
+    // page from a missing journal entry.
+    fn stage49_floor(&mut self, first: usize, last: usize) -> u64 {
+        if first >= last || last > self.pages.len() || last-first < 256 { return 0; }
+        if self.stage49_floors.is_empty() {
+            self.stage49_floors.resize(self.pages.len().div_ceil(STAGE49_FLOOR_PAGES),None);
+        }
+        let mut min = u64::MAX;
+        for region in first/STAGE49_FLOOR_PAGES..=(last-1)/STAGE49_FLOOR_PAGES {
+            let floor = match self.stage49_floors[region] {
+                Some(floor) => floor,
+                None => {
+                    let lo=region*STAGE49_FLOOR_PAGES;
+                    let hi=(lo+STAGE49_FLOOR_PAGES).min(self.pages.len());
+                    let floor=self.pages[lo..hi].iter().copied().min().unwrap_or(0);
+                    self.stage49_floors[region]=Some(floor);
+                    floor
+                }
+            };
+            min=min.min(floor);
+            if min==0 { break; }
+        }
+        min
+    }
+}
+const STAGE49_FLOOR_PAGES: usize = 64;
+fn stage49_pending_sparse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE49_PENDING_SPARSE"))
+}
+// Queries, filtered answers, certificate retries, pages not visited.
+static STAGE49_PENDING: [AtomicU64;4] = [const { AtomicU64::new(0) };4];
+fn stage49_floor_for(copied: &mut Copied, base: usize, a: usize, e: usize) -> u64 {
+    if !stage49_pending_sparse() { return 0; }
+    let Some(first)=(a/PAGE).checked_sub(base) else { return 0; };
+    let Some(last)=e.div_ceil(PAGE).checked_sub(base) else { return 0; };
+    copied.stage49_floor(first,last)
+}
+fn stage49_stale_filtered(base: usize, pages: &[u64], first: usize, last: usize, written: &[(usize,u64)]) -> Vec<usize> {
+    // Only legal after a nonzero per-page floor has been revalidated.
+    written.iter().filter_map(|&(p,w)| (p>=first && p<last && p>=base
+        && pages.get(p-base).is_some_and(|&at| w>at)).then_some(p)).collect()
 }
 
 fn stage41_sparse_refresh() -> bool {
@@ -109,7 +163,7 @@ fn stale_runs(copied: &mut Copied, start: usize, end: usize, from: usize, to: us
 #[test]
 fn stage41_sparse_refresh_matches_dense_for_partial_and_complete_ranges() {
     let make = |pages: Vec<u64>| Copied { unfilled: pages.iter().filter(|&&v| v == 0).count(), pages,
-        ranged: [(0, 0, 0); 2], proof: None };
+        ranged: [(0, 0, 0); 2], proof: None, stage49_floors: Vec::new() };
     let start = 3 * PAGE + 17;
     let end = 10 * PAGE - 23;
     for (pages, ranged) in [(vec![4, 6, 5, 3, 5, 7, 2], 0), (vec![0, 6, 0, 3, 0, 7, 0], 5)] {
@@ -5193,6 +5247,15 @@ static VERSION_CHECKS: AtomicU64 = AtomicU64::new(0);
 static VERSION_HITS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn log_stage10() {
+    if stage49_pending_sparse() {
+        let [queries,filtered,retries,omitted_pages]=STAGE49_PENDING.each_ref().map(|v|v.load(Ordering::Relaxed));
+        tracing::info!(queries,filtered,retries,omitted_pages,"stage49 pending-write version floors (cumulative)");
+    }
+    if stage49_card_window_alias() || stage49_registered_alias() {
+        let [window_aliases,window_bytes]=STAGE49_ALIAS.each_ref().map(|v|v.load(Ordering::Relaxed));
+        let [registered_aliases,registered_bytes]=STAGE49_REGISTERED.each_ref().map(|v|v.load(Ordering::Relaxed));
+        tracing::info!(window_aliases,window_bytes,registered_aliases,registered_bytes,"stage49 canonical owner reuse (cumulative nominal bytes, not physical residency)");
+    }
     if root_cbv_demand() {
         let [reused,made,overlap_fallback,scratch] = ROOT_DEMAND.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
         tracing::info!(reused,made_kib=made>>10,overlap_fallback,scratch,"stage14 root constant backing");
@@ -5594,7 +5657,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranged: [(0, 0, 0); 2], proof: None, unfilled: pages as usize }),
+            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranged: [(0, 0, 0); 2], proof: None, unfilled: pages as usize, stage49_floors: Vec::new() }),
             min_taken: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             unwatched_baseline: Default::default(),
@@ -6251,8 +6314,32 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = crate::submission_batch::JournalScratch::take();
+        if stage49_pending_sparse() && busy.iter().any(|&(a,e)| e.div_ceil(PAGE).saturating_sub(a/PAGE)>=256) {
+            return busy.into_iter().any(|(a,e)| {
+                let mut copied=self.copied.lock().unwrap_or_else(|e|e.into_inner());
+                let after = stage49_floor_for(&mut copied,base,a,e);
+                if after==0 { return match crate::watch::asked_into(a,e,&mut written) {
+                    Some(_) => crate::hot_ranges::stale_pages(base,&copied.pages,a/PAGE,e.div_ceil(PAGE),&written).next().is_some(),
+                    None => true,
+                }; }
+                drop(copied);
+                STAGE49_PENDING[0].fetch_add(1,Ordering::Relaxed);
+                if crate::watch::asked_into_after(a,e,after,&mut written).is_none() { return true; }
+                let mut copied=self.copied.lock().unwrap_or_else(|e|e.into_inner());
+                if after!=0 {
+                    if stage49_floor_for(&mut copied,base,a,e)<after {
+                        STAGE49_PENDING[2].fetch_add(1,Ordering::Relaxed);
+                        return true; // caller settles/merges as before
+                    }
+                    STAGE49_PENDING[1].fetch_add(1,Ordering::Relaxed);
+                    STAGE49_PENDING[3].fetch_add((e.div_ceil(PAGE)-a/PAGE).saturating_sub(written.len()) as u64,Ordering::Relaxed);
+                    return written.iter().any(|&(p,w)|p>=base && copied.pages.get(p-base).is_some_and(|&at|w>at));
+                }
+                crate::hot_ranges::stale_pages(base,&copied.pages,a/PAGE,e.div_ceil(PAGE),&written).next().is_some()
+            });
+        }
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked_into(a, e, &mut written) {
             Some(_) => crate::hot_ranges::stale_pages(base, &copied.pages, a / PAGE, e.div_ceil(PAGE), &written).next().is_some(),
             None => true,
@@ -6312,13 +6399,30 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some(now) = crate::watch::writes_into(a, e, true, &mut written) else {
+            let after = if stage49_pending_sparse() {
+                STAGE49_PENDING[0].fetch_add(1,Ordering::Relaxed);
+                stage49_floor_for(&mut self.copied.lock().unwrap_or_else(|e|e.into_inner()),base,a,e)
+            } else { 0 };
+            let Some(mut now) = crate::watch::writes_into_after(a, e, true, after, &mut written) else {
                 note_stale(1);
                 return true;
             };
             let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied.pages, a, e, &written)
+                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                if after != 0 && stage49_floor_for(&mut copied,base,a,e)>=after {
+                    STAGE49_PENDING[1].fetch_add(1,Ordering::Relaxed);
+                    STAGE49_PENDING[3].fetch_add((e.div_ceil(PAGE)-a/PAGE).saturating_sub(written.len()) as u64,Ordering::Relaxed);
+                    stage49_stale_filtered(base,&copied.pages,a/PAGE,e.div_ceil(PAGE),&written)
+                } else {
+                    if after!=0 {
+                        STAGE49_PENDING[2].fetch_add(1,Ordering::Relaxed);
+                        drop(copied);
+                        let Some(full) = crate::watch::writes_into(a,e,true,&mut written) else { note_stale(1); return true; };
+                        now=full;
+                        copied=self.copied.lock().unwrap_or_else(|e|e.into_inner());
+                    }
+                    stale_pages_in(base, &copied.pages, a, e, &written)
+                }
             };
             if stale.is_empty() {
                 continue;
@@ -7193,12 +7297,7 @@ impl Shadow {
         let copied = &mut *copied;
         // (`copied.pages` counts pages from the one `start` lies in, which
         // is page 0 of a tiled window.)
-        if let Some(at) = copied.pages.get_mut(page)
-            && *at != 0
-        {
-            *at = 0;
-            copied.unfilled += 1;
-        }
+        copied.mark_page(page,0);
         for range in &mut copied.ranged {
             if range.0 < hi && lo < range.1 {
                 *range = (0, 0, 0);
@@ -7840,7 +7939,7 @@ impl Shadow {
         let held = *at != 0 && *at >= before && crate::watch::block_published(block);
         if held {
             let next = (*at).max(now);
-            *at = next;
+            copied.mark_page(page,next);
             self.sync_min_taken(&copied);
         }
         held
@@ -8052,6 +8151,11 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
     map
 }
 
+fn stage49_registered_alias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE49_REGISTERED_ALIAS"))
+}
+static STAGE49_REGISTERED: [AtomicU64;2] = [const { AtomicU64::new(0) };2];
 fn registered_reclaim_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_REGISTERED_SHADOW_RECLAIM"))
@@ -8513,6 +8617,25 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
         drop(map);
         return outside();
     };
+    if stage49_registered_alias() && map.get(&key).is_some_and(|e| e.shadow.is_none()) {
+        let end=map.get(&key)?.end;
+        // Only identical live registered extents. Preserve the exact root
+        // end and typed element offsets. The old resource lifetime is held
+        // by the shared Arc, and both names see the same pending writes.
+        if end <= 1u64<<32 && end.saturating_sub(key.0)>=64<<10 {
+            let shared=map.range((key.0,0)..=(key.0,usize::MAX)).take(64).filter(|(k,e)| **k!=key && e.end==end)
+                .filter_map(|(_,e)|e.shadow.as_ref()).find(|s| s.start==key.0 && s.len==end-key.0
+                    && s.place.is_none() && !s.mapped && s.tiled.is_none()
+                    && !s.changes_only.load(Ordering::Relaxed) && !s.words_kept.load(Ordering::Relaxed)
+                    && (!wc_no_back() || s.card.is_none() || s.len<wc_no_back_min() || s.wc.load(Ordering::Relaxed)==1))
+                .cloned();
+            if let Some(shared)=shared {
+                STAGE49_REGISTERED[0].fetch_add(1,Ordering::Relaxed);
+                STAGE49_REGISTERED[1].fetch_add(end-key.0,Ordering::Relaxed);
+                map.get_mut(&key)?.shadow=Some(shared);
+            }
+        }
+    }
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
@@ -8953,23 +9076,34 @@ impl<T> LooseWindows<T> {
     }
 }
 impl LooseWindows<Shadow> {
-    fn containing(&self, range: WindowKey, root: bool) -> Option<WindowKey> {
+    fn containing(&self, range: WindowKey, root: bool, allow_card: bool) -> Option<WindowKey> {
         // Only on a name miss. Bound the predecessor walk; an unexamined
         // candidate merely loses a reuse opportunity, never changes data.
         canonical_owner(self.owners.range(..=(range.0, u64::MAX)).rev().take(128)
             // Share ordinary nonlocal backing first: a mapped or two-sided
             // owner can have different write-back and resource-state rules.
-            .filter(|(_, s)| s.place.is_none() && s.card.is_none() && !s.mapped)
+            .filter(|(key, s)| {
+                if s.place.is_some() || s.mapped { return false; }
+                if s.card.is_none() { return true; }
+                allow_card && s.tiled.is_none() && stage49_card_window_alias() && stage49_same_end(**key,range)
+                    && !s.address_local && !s.changes_only.load(Ordering::Relaxed)
+                    && !s.words_kept.load(Ordering::Relaxed)
+                    && (!wc_no_back() || s.len < wc_no_back_min() || s.wc.load(Ordering::Relaxed)==1)
+            })
             .map(|(key, _)| *key), range, root)
     }
     fn bind_existing(&mut self, name: WindowName) -> Option<Arc<Shadow>> {
         // Never evict an alias on capacity pressure: a descriptor may still
         // name it. Bounded bookkeeping, conservative exact allocation fallback.
         if self.aliases.len() >= 16384 { return None; }
-        let key = self.containing(name.0, name.1)?;
+        let key = self.containing(name.0, name.1,true)?;
         let owner = self.bind_key(name, key)?;
         CANONICAL_MADE.fetch_add(1, Ordering::Relaxed);
         CANONICAL_AVOIDED.fetch_add(name.0.1, Ordering::Relaxed);
+        if owner.card.is_some() {
+            STAGE49_ALIAS[0].fetch_add(1,Ordering::Relaxed);
+            STAGE49_ALIAS[1].fetch_add(name.0.1,Ordering::Relaxed);
+        }
         Some(owner)
     }
 }
@@ -8993,6 +9127,15 @@ static CANONICAL_TRANSIENT: AtomicU64 = AtomicU64::new(0);
 static CANONICAL_AVOIDED: AtomicU64 = AtomicU64::new(0);
 static BOUNDED_VIEWS: AtomicU64 = AtomicU64::new(0);
 
+fn stage49_card_window_alias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE49_CARD_WINDOW_ALIAS"))
+}
+fn stage49_same_end(owner: WindowKey, requested: WindowKey) -> bool {
+    requested.1>0 && owner.0<=requested.0 && owner.0.checked_add(owner.1)
+        .zip(requested.0.checked_add(requested.1)).is_some_and(|(a,b)|a==b)
+}
+static STAGE49_ALIAS: [AtomicU64;2] = [const { AtomicU64::new(0) };2];
 fn canonical_owner(keys: impl Iterator<Item = WindowKey>, range: WindowKey, root: bool) -> Option<WindowKey> {
     let end = range.0.checked_add(range.1)?;
     keys.filter(|&(start, size)| start <= range.0 && start.checked_add(size)
@@ -9136,7 +9279,7 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
             return Some(shadow.clone());
         }
         if any && !unsized_ask {
-            if let Some(key) = map.containing((address, end - address), false) {
+            if let Some(key) = map.containing((address, end - address), false,false) {
                 if let Some(shadow) = map.get(&key) {
                     note(shadow);
                     CANONICAL_TRANSIENT.fetch_add(1, Ordering::Relaxed);
@@ -9189,7 +9332,7 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
             return Some(shadow.clone());
         }
         if any && !unsized_ask {
-            if let Some(key) = map.containing((address, end - address), false) {
+            if let Some(key) = map.containing((address, end - address), false,false) {
                 if let Some(shadow) = map.get(&key) {
                     note(shadow);
                     CANONICAL_TRANSIENT.fetch_add(1, Ordering::Relaxed);
@@ -10421,4 +10564,79 @@ fn stage14_root_constant_stops_at_original_cell_end() {
     assert_eq!(root_cbv_len(0),64 << 10);
     assert_eq!(root_cbv_len(WINDOW-256),256);
     assert_eq!(root_cbv_len(WINDOW),64 << 10);
+}
+
+#[cfg(test)]
+mod stage49_tests {
+    use super::*;
+    fn copied(pages:Vec<u64>)->Copied {
+        Copied { unfilled:pages.iter().filter(|&&p|p==0).count(),pages,ranged:[(0,0,0);2],proof:None,stage49_floors:Vec::new() }
+    }
+    #[test]
+    fn stage49_floor_recomputes_and_never_hides_a_zero_or_older_stamp() {
+        let mut c=copied(vec![50;1024]);
+        assert_eq!(c.stage49_floor(10,900),50);
+        for i in 0..1024 { c.mark_page(i,70); }
+        assert_eq!(c.stage49_floor(10,900),70);
+        c.mark_page(511,17); assert_eq!(c.stage49_floor(10,900),17);
+        c.mark_page(511,0); assert_eq!(c.stage49_floor(10,900),0); assert_eq!(c.unfilled,1);
+        c.mark_page(511,75); assert_eq!(c.stage49_floor(10,900),70); assert_eq!(c.unfilled,0);
+        c.mark_page(0,4); assert_eq!(c.stage49_floor(10,900),4); // conservative boundary
+    }
+    #[test]
+    fn stage49_filtered_pending_matches_full_scan() {
+        for seed in 0..32usize {
+            let base=17; let pages:Vec<u64>=(0..2784).map(|i|20+((i*13+seed*17)%31) as u64).collect();
+            let mut c=copied(pages);
+            let first=base+seed; let last=base+2784-seed;
+            let floor=c.stage49_floor(first-base,last-base); assert!(floor>0);
+            let written:Vec<_>=(first..last).filter(|p|(p+seed)%7==0).map(|p|(p,((p*19+seed)%79) as u64)).collect();
+            let filtered:Vec<_>=written.iter().copied().filter(|&(_,w)|w>floor).collect();
+            let expected=crate::hot_ranges::stale_pages(base,&c.pages,first,last,&written).collect::<Vec<_>>();
+            assert_eq!(stage49_stale_filtered(base,&c.pages,first,last,&filtered),expected);
+        }
+    }
+    #[test]
+    fn stage49_canonical_card_alias_preserves_logical_end() {
+        let m=1<<20;
+        assert!(stage49_same_end((0,8*m),(4*m,4*m)));
+        assert!(!stage49_same_end((0,8*m),(4*m,2*m)));
+        assert!(!stage49_same_end((0,8*m),(9*m,m)));
+        assert!(!stage49_same_end((u64::MAX,2),(u64::MAX,1)));
+    }
+    #[test]
+    #[ignore]
+    fn stage49_registered_alias_lifetime() {
+        if host().is_none() { println!("STAGE49_INCONCLUSIVE,no D3D12 device"); return; }
+        let addr=0x1800_0000u64; let len=64<<10;
+        register(1,addr,len);
+        let first=find(addr,len).expect("first shadow allocation");
+        register(2,addr,len);
+        let second=find(addr,len).expect("second shadow allocation");
+        let alias=stage49_registered_alias();
+        assert_eq!(Arc::ptr_eq(&first,&second),alias);
+        if alias { assert_eq!(first.gpu(addr),second.gpu(addr)); }
+        unregister(2,addr);
+        assert!(Arc::ptr_eq(&find(addr,len).expect("surviving shadow"),&first));
+        unregister(1,addr);
+        assert_ne!(first.gpu(addr),0);
+        assert_ne!(second.gpu(addr),0);
+        println!("STAGE49_ALIAS,enabled={alias},same_owner={}",Arc::ptr_eq(&first,&second));
+    }
+    #[test]
+    #[ignore]
+    fn stage49_pending_floor_costs() {
+        use std::hint::black_box;
+        let n=(174<<20)/PAGE; let base=13; let mut c=copied(vec![100;n]);
+        let written:Vec<_>=(base..base+n).map(|p|(p,if p%127==0 {101} else {99})).collect();
+        let filtered:Vec<_>=written.iter().copied().filter(|&(_,w)|w>100).collect();
+        for fast in [false,true,true,false] {
+            let start=std::time::Instant::now(); let mut count=0;
+            for _ in 0..2000 {
+                if fast { assert_eq!(c.stage49_floor(0,n),100); count+=black_box(stage49_stale_filtered(base,&c.pages,base,base+n,&filtered)).len(); }
+                else { count+=black_box(crate::hot_ranges::collect_stale_pages_merge(base,&c.pages,base,base+n,&written)).len(); }
+            }
+            println!("STAGE49_PENDING,fast={fast},stale={count},us={}",start.elapsed().as_micros());
+        }
+    }
 }
