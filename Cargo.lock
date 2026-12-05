@@ -655,6 +655,7 @@ dependencies = [
  "clap",
  "memchr",
  "tempfile",
+ "tracing",
  "victory-core",
  "victory-formats",
  "victory-game",

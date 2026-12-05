@@ -312,6 +312,15 @@ fn static_samplers_kept() -> bool {
     })
 }
 
+/// Preserve the established static-sampler safeguard in the experimental cache.
+/// The offline warm tool still uses its original pipeline library.
+fn blob_mode() -> bool {
+    super::blob_cache::enabled() && !WARMING.load(Ordering::Relaxed) && !static_samplers_kept()
+}
+pub(super) fn blob_allowed() -> bool {
+    blob_mode() && !STATIC_SAMPLERS.get()
+}
+
 /// Names the pipeline this thread makes next.
 pub(crate) fn label(text: String) {
     LABEL.with(|l| *l.borrow_mut() = text);
@@ -864,7 +873,17 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let Some(dir) = DIR.get() else { return };
+    // Per-PSO mode still saves usage/slow lists, but does not instantiate
+    // the monolithic library just to do that. Retain the existing lock.
+    static BLOB_WRITER: OnceLock<Option<std::fs::File>> = OnceLock::new();
+    let library = if blob_mode() {
+        if BLOB_WRITER.get_or_init(|| claim_cache(dir).ok()).is_none() { return; }
+        None
+    } else {
+        let Some(library) = library() else { return };
+        Some(library)
+    };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let every = if crate::residency::pressured() { SAVE_EVERY_PRESSURED } else { SAVE_EVERY };
@@ -877,7 +896,7 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let bytes = match persist(dir, library) {
+    let bytes = match library.map_or(Ok(0), |library| persist(dir, library)) {
         Ok(bytes) => bytes,
         Err(error) => {
             tracing::warn!(%error, "host pipeline library not saved");
@@ -891,7 +910,7 @@ pub(crate) fn save(now: bool) {
     // must not write the earlier runs' list over with nothing.
     // (Of the keys, those asked for lately: `keep_runs`.)
     let used: Vec<String> = used().as_ref().map(|u| kept_lines(u, keep_runs())).unwrap_or_default();
-    if bytes > 0 {
+    if let Some(library) = library.filter(|_| bytes > 0) {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -1297,6 +1316,14 @@ mod tests {
         std::fs::write(dir.join(COUNT_FILE), "8123 2500").unwrap();
         assert_eq!(read_counts(&dir), (8123, 2500));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage46_static_sampler_scope_preserves_bypass() {
+        if static_samplers_kept() { return; }
+        let _guard = with_static_samplers(true);
+        assert!(!blob_allowed());
+        assert!(STATIC_SAMPLERS.get());
     }
 
     #[test]

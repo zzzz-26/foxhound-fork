@@ -73,6 +73,16 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
     let before = (!floats.is_null())
         // SAFETY: the title passes its struct of three floats or null.
         .then(|| unsafe { [floats.read_unaligned(), floats.add(1).read_unaligned(), floats.add(2).read_unaligned()] });
+    #[cfg(windows)]
+    if let Some(nits) = victory_gpu::hdr::display_info() {
+        if !floats.is_null() {
+            for (k, value) in nits.into_iter().enumerate() {
+                unsafe { floats.add(k).write_unaligned(value) };
+            }
+        }
+        tracing::info!(preference, ?nits, "HDR10 mode requested and supported by Windows display");
+        return 1;
+    }
     let wanted = std::env::var("VICTORY_HDR_INFO").ok().and_then(|v| {
         if v.trim() == "1" {
             return Some([0.01, 1000.0, 1000.0]);

@@ -12,6 +12,7 @@
 //!   `dxc.exe`, `DXC=<path>` or the Windows SDK's).
 //! - `LIB66_STORE=<file>` / `LIB66_LOAD=<file>` (with `SM66`): that pipeline stored
 //!   in a pipeline library written to the file / loaded from it.
+//! - `BLOB66_STORE=<file>` / `BLOB66_LOAD=<file>`: direct cached PSO experiment.
 //! - `SHIFT=<n>`: n other static samplers made (and kept) first. `SWAP66=1`: a root
 //!   signature with the composite's samplers in another order made first.
 //! - `SAMPLERS=<n>`, `PAST=<k>`: a bound heap of n point samplers, k written past it.
@@ -622,7 +623,17 @@ fn main() -> windows::core::Result<()> {
                 ..Default::default()
             };
             let device1: ID3D12Device1 = device.cast()?;
-            let pso66: ID3D12PipelineState = if let Some(path) = std::env::var_os("LIB66_LOAD") {
+            let pso66: ID3D12PipelineState = if let Some(path) = std::env::var_os("BLOB66_LOAD") {
+                let bytes = std::fs::read(path).expect("direct PSO blob file");
+                let mut d = std::ptr::read(&desc66);
+                d.CachedPSO = D3D12_CACHED_PIPELINE_STATE {
+                    pCachedBlob: bytes.as_ptr().cast(), CachedBlobSizeInBytes: bytes.len(),
+                };
+                // No silent fallback: a refusal is an inconclusive cached-PSO test.
+                let p = device.CreateComputePipelineState(&d)?;
+                println!("stage46 probe66 direct cached blob accepted");
+                p
+            } else if let Some(path) = std::env::var_os("LIB66_LOAD") {
                 let bytes = std::fs::read(&path).expect("library file");
                 let library: ID3D12PipelineLibrary = device1.CreatePipelineLibrary(&bytes)?;
                 let p = library.LoadComputePipeline(windows::core::w!("probe66"), &desc66)?;
@@ -632,6 +643,12 @@ fn main() -> windows::core::Result<()> {
                 p
             } else {
                 let p: ID3D12PipelineState = device.CreateComputePipelineState(&desc66)?;
+                if let Some(path) = std::env::var_os("BLOB66_STORE") {
+                    let blob = p.GetCachedBlob()?;
+                    let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+                    std::fs::write(path, bytes).expect("direct PSO blob written");
+                    println!("stage46 probe66 direct cached blob saved ({} bytes)", bytes.len());
+                }
                 if let Some(path) = std::env::var_os("LIB66_STORE") {
                     let library: ID3D12PipelineLibrary = device1.CreatePipelineLibrary(&[])?;
                     library.StorePipeline(windows::core::w!("probe66"), &p)?;

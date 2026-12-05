@@ -84,6 +84,8 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        #[cfg(feature = "diagnostics")]
+        crate::heapfeed_audit::observed(page, parts);
         self.latest_write = self.latest_write.max(now);
         if version_refresh() {
             self.version = self.version.checked_add(1).expect("journal version exhausted");

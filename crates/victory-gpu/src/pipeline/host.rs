@@ -680,13 +680,18 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::library::name("compute", &root_blob, &[dxil(0).unwrap_or_default()], "");
-            let made = super::library::pipeline(
+            let made = super::blob_cache::create(&name, |bytes| {
+                let mut desc = unsafe { std::ptr::read(&desc) };
+                desc.CachedPSO = super::blob_cache::cached(bytes);
+                // SAFETY: all description pointers, including cached bytes, live through creation.
+                unsafe { host.device.CreateComputePipelineState(&desc) }
+            }).unwrap_or_else(|| super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
                 // SAFETY: as above.
                 || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
+            ));
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -833,13 +838,18 @@ impl HostPipeline {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            super::library::pipeline(
+            super::blob_cache::create(name, |bytes| {
+                // SAFETY: borrowed root pointer is ManuallyDrop, as in the original descriptor.
+                let mut desc = unsafe { std::ptr::read(desc) };
+                desc.CachedPSO = super::blob_cache::cached(bytes);
+                unsafe { host.device.CreateGraphicsPipelineState(&desc) }
+            }).unwrap_or_else(|| super::library::pipeline(
                 name,
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
                 // SAFETY: as above.
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
-            )
+            ))
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
         if made.is_err() && rect_gs.is_some() {
@@ -914,9 +924,10 @@ impl HostPipeline {
 
 /// A stream subobject: its type, then its description, pointer-aligned.
 #[repr(C, align(8))]
+#[derive(Clone, Copy)]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
-fn stream_pipeline<S>(
+fn stream_pipeline<S: Copy>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
@@ -927,13 +938,30 @@ fn stream_pipeline<S>(
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
-    super::library::pipeline(
+    super::blob_cache::create(name, |bytes| {
+        #[repr(C)]
+        struct CachedStream<S> {
+            stream: S,
+            cache: Sub<D3D12_CACHED_PIPELINE_STATE>,
+        }
+        if bytes.is_none() { return unsafe { device.CreatePipelineState(&desc) }; }
+        let mut combined = CachedStream {
+            stream: *stream,
+            cache: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, super::blob_cache::cached(bytes)),
+        };
+        let with_cache = D3D12_PIPELINE_STATE_STREAM_DESC {
+            SizeInBytes: size_of::<CachedStream<S>>(),
+            pPipelineStateSubobjectStream: std::ptr::from_mut(&mut combined).cast(),
+        };
+        // SAFETY: complete pointer-aligned subobjects and live shader/cache data.
+        unsafe { device.CreatePipelineState(&with_cache) }
+    }).unwrap_or_else(|| super::library::pipeline(
         name,
         // SAFETY: the stream holds whole subobjects pointing at live data.
         |library, name| unsafe { library.LoadPipeline(name, &desc) },
         // SAFETY: as above.
         || unsafe { device.CreatePipelineState(&desc) },
-    )
+    ))
 }
 
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
@@ -948,6 +976,7 @@ fn graphics_depth_bounds_pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Stream {
         root: Sub<*mut std::ffi::c_void>,
         vs: Sub<D3D12_SHADER_BYTECODE>,
@@ -964,6 +993,7 @@ fn graphics_depth_bounds_pipeline(
         samples: Sub<DXGI_SAMPLE_DESC>,
     }
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct StreamGs {
         base: Stream,
         gs: Sub<D3D12_SHADER_BYTECODE>,
@@ -1021,6 +1051,7 @@ fn mesh_pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Stream<D> {
         root: Sub<*mut std::ffi::c_void>,
         ms: Sub<D3D12_SHADER_BYTECODE>,
@@ -1173,6 +1204,124 @@ mod tests {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
         }
+    }
+
+    /// Native per-PSO blobs: cold creation, cached creation, damaged file,
+    /// and driver refusal fallback, without touching the gameplay cache.
+    #[test]
+    #[ignore]
+    fn stage46_compute_blob_roundtrip() {
+        let Some(host) = host() else { eprintln!("STAGE46_INCONCLUSIVE no device"); return; };
+        let Some(dxc) = dxc() else { eprintln!("STAGE46_INCONCLUSIVE no dxc"); return; };
+        let dir = tempfile::tempdir().unwrap();
+        let cs = compile(&dxc, dir.path(), "[numthreads(1,1,1)] void main() {}", "cs_6_5");
+        let (root, _) = root_signature(&host.device, &[], &[], true).unwrap();
+        let path = dir.path().join("compute.blob");
+        let create = |bytes: Option<&[u8]>| {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: code(&cs),
+                CachedPSO: super::super::blob_cache::cached(bytes),
+                ..Default::default()
+            };
+            unsafe { host.device.CreateComputePipelineState(&desc) }
+        };
+        let began = std::time::Instant::now();
+        drop(super::super::blob_cache::create_at(&path, &create).unwrap());
+        let cold_us = began.elapsed().as_secs_f64() * 1e6;
+        if !path.exists() { eprintln!("STAGE46_INCONCLUSIVE driver supplied no storable blob"); return; }
+        let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
+        let began = std::time::Instant::now();
+        drop(super::super::blob_cache::create_at(&path, &create).unwrap());
+        let warm_us = began.elapsed().as_secs_f64() * 1e6;
+        assert!(super::super::library::LOADED.load(Ordering::Relaxed) > loaded, "cached creation not accepted");
+        let calls = std::cell::Cell::new(0u32);
+        drop(super::super::blob_cache::create_at(&path, |b| {
+            calls.set(calls.get() + 1);
+            if b.is_some() { return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)); }
+            create(None)
+        }).unwrap());
+        assert_eq!(calls.get(), 2);
+        std::fs::write(&path, b"bad").unwrap();
+        drop(super::super::blob_cache::create_at(&path, |b| {
+            assert!(b.is_none());
+            create(b)
+        }).unwrap());
+        eprintln!("stage46 compute blob: cold_us={cold_us:.1} warm_us={warm_us:.1} bytes={}", std::fs::metadata(&path).unwrap().len());
+    }
+
+    /// Run the existing graphics readback correctness test through the
+    /// new cache and its stream descriptor, with a disposable cache folder.
+    #[test]
+    #[ignore]
+    fn stage46_graphics_stream_blob_roundtrip() {
+        let Some(host) = host() else { eprintln!("STAGE46_INCONCLUSIVE no device"); return; };
+        if host.software || !host.depth_bounds() || dxc().is_none() {
+            eprintln!("STAGE46_INCONCLUSIVE no hardware depth bounds or dxc"); return;
+        }
+        assert!(super::super::blob_cache::enabled(), "set VICTORY_STAGE46_PSO_BLOBS=1");
+        let dir = tempfile::tempdir().unwrap();
+        super::super::library::use_pipeline_cache(dir.path().to_path_buf());
+        depth_bounds_pipeline_loads_and_filters_draws();
+        assert!(dir.path().join("stage46-pso-blobs").is_dir());
+        if host.mesh_shaders() { a_mesh_pipeline_loads_from_the_library(); }
+        eprintln!("stage46 graphics stream cache and depth-bounds readback passed");
+    }
+
+    /// Synthetic PSO population. Different depth biases give distinct keys;
+    /// this is not a representative title shader mix. Run each mode in a
+    /// fresh process, reuse only its dedicated test cache for a warm trial.
+    #[test]
+    #[ignore]
+    fn stage46_pso_population() {
+        let Some(host) = host() else { eprintln!("STAGE46_INCONCLUSIVE no device"); return; };
+        if host.software || !host.depth_bounds() { eprintln!("STAGE46_INCONCLUSIVE hardware depth bounds required"); return; }
+        let Some(dxc) = dxc() else { eprintln!("STAGE46_INCONCLUSIVE no dxc"); return; };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = std::env::var_os("VICTORY_STAGE46_TEST_CACHE").map(PathBuf::from).unwrap_or_else(|| dir.path().join("cache"));
+        super::super::library::use_pipeline_cache(folder);
+        let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
+        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth.DepthEnable = true.into();
+        let n = std::env::var("VICTORY_STAGE46_TEST_PSOS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(128).clamp(8, 512);
+        let release = crate::switch::on("VICTORY_STAGE46_TEST_RELEASE");
+        let base = crate::copystat::process_memory().1;
+        let mut peak = base;
+        let mut held = Vec::new();
+        let mut released = 0;
+        let began = std::time::Instant::now();
+        for i in 0..n {
+            g.rasterizer.DepthBias = i as i32;
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: code(&vs), PS: code(&ps), BlendState: g.blend, SampleMask: g.sample_mask,
+                RasterizerState: g.rasterizer, DepthStencilState: g.depth,
+                IBStripCutValue: g.strip_cut, PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1, RTVFormats: g.targets.RTFormats, DSVFormat: g.depth_format, SampleDesc: g.samples,
+                ..Default::default()
+            };
+            let name = super::super::library::name("stage46 population", &root_blob, &[&vs,&ps], &g.describe());
+            let p = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name).unwrap();
+            peak = peak.max(crate::copystat::process_memory().1);
+            if release && super::super::blob_cache::durable() { drop(p); released += 1; } else { held.push(p); }
+        }
+        let elapsed = began.elapsed().as_secs_f64() * 1e3;
+        let made = super::super::library::MADE.load(Ordering::Relaxed);
+        let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
+        let retained = crate::copystat::process_memory().1;
+        let began = std::time::Instant::now();
+        super::super::library::save(true);
+        let save_ms = began.elapsed().as_secs_f64() * 1e3;
+        drop(held);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let end = crate::copystat::process_memory().1;
+        println!("STAGE46_POPULATION,n={n},release={release},released={released},made={made},loaded={loaded},peak_delta={},retained_delta={},end_delta={},elapsed_ms={elapsed:.3},save_ms={save_ms:.3}", peak.saturating_sub(base),retained as i128-base as i128,end as i128-base as i128);
+        if release && released == 0 { eprintln!("STAGE46_INCONCLUSIVE no stored PSO eligible for release"); }
     }
 
     /// A mesh pipeline made once is loaded from the library the next time,

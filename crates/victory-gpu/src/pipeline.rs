@@ -1270,6 +1270,8 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
+mod blob_cache;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;

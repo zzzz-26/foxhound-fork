@@ -139,8 +139,8 @@ const FUNCTIONS: [(&str, Does, [u8; 2]); 24] = [
     ("down", Does::Button(DOWN), [0x28, 0]),
     ("left", Does::Button(LEFT), [0x25, 0]),
     ("right", Does::Button(RIGHT), [0x27, 0]),
-    ("lb", Does::Button(LEFT_SHOULDER), [b'Q', 0]),
-    ("rb", Does::Button(RIGHT_SHOULDER), [b'E', 0]),
+    ("lb", Does::Button(LEFT_SHOULDER), [b'Q', 0x05]),
+    ("rb", Does::Button(RIGHT_SHOULDER), [b'E', 0x06]),
     ("ls", Does::Button(LEFT_STICK), [b'F', 0x10]),
     ("rs", Does::Button(RIGHT_STICK), [b'H', 0x04]),
     ("lt", Does::LeftTrigger, [b'Z', 0x02]),
@@ -283,6 +283,7 @@ struct Mouse {
     buttons: Vec<u8>,
     x: f32,
     y: f32,
+    wheel: i8,
 }
 
 /// Mouse movement the title's window was told of since the last poll
@@ -290,8 +291,58 @@ struct Mouse {
 static MOUSE_MOVED: [std::sync::atomic::AtomicI32; 2] = [const { std::sync::atomic::AtomicI32::new(0) }; 2];
 
 pub(crate) fn mouse_moved(dx: i32, dy: i32) {
+    if input_mode() == InputMode::Pad { return; }
     MOUSE_MOVED[0].fetch_add(dx, Ordering::Relaxed);
     MOUSE_MOVED[1].fetch_add(dy, Ordering::Relaxed);
+}
+
+/// The existing merged input remains the default. Forced modes do not
+/// change the logical pad identity, so switching configurations does not
+/// introduce a new controller device for the title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputMode { Auto, MouseKeyboard, Pad }
+fn parse_input_mode(s: &str) -> InputMode {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mnk" => InputMode::MouseKeyboard,
+        "pad" => InputMode::Pad,
+        _ => InputMode::Auto,
+    }
+}
+fn input_mode() -> InputMode {
+    static MODE: std::sync::OnceLock<InputMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_input_mode(&std::env::var("VICTORY_CONTROLS").unwrap_or_default()))
+}
+#[cfg(windows)]
+pub(crate) fn mouse_camera() -> bool { input_mode() != InputMode::Pad && controls().mouse }
+
+#[cfg(windows)]
+static WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(windows)]
+pub(crate) fn mouse_wheel(delta: i32) {
+    if input_mode() == InputMode::Pad || std::env::var_os("VICTORY_WHEEL").is_some_and(|v| v == "0") { return; }
+    let delta = if std::env::var_os("VICTORY_WHEEL_INVERT").is_some_and(|v| v == "1") { -delta } else { delta };
+    let _ = WHEEL.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(delta).clamp(-960,960)));
+}
+
+/// A wheel notch is a held D-pad direction followed by a neutral interval.
+/// Do not consume all notches in a single 4 ms input poll (a slow game can
+/// miss that reading). Bound the queue and clear it when focus is lost.
+#[derive(Default)]
+struct WheelPulse { queued: i32, held: i8, until: Option<Instant> }
+impl WheelPulse {
+    fn step(&mut self, delta: i32, now: Instant) -> i8 {
+        self.queued = self.queued.saturating_add(delta).clamp(-960,960);
+        if self.until.is_some_and(|until| now < until) { return self.held; }
+        if self.held != 0 {
+            self.held = 0;
+            self.until = Some(now + Duration::from_millis(80));
+        } else if self.queued.abs() >= 120 {
+            self.held = self.queued.signum() as i8;
+            self.queued -= i32::from(self.held) * 120;
+            self.until = Some(now + Duration::from_millis(80));
+        }
+        self.held
+    }
 }
 
 /// Mouse velocity (counts a second, smoothed over about 25 ms) to a stick:
@@ -339,6 +390,8 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
             }
         }
     }
+    if mouse.wheel > 0 { pad.buttons |= LEFT; }
+    if mouse.wheel < 0 { pad.buttons |= RIGHT; }
     let clamp = |v: f32| v.clamp(-1.0, 1.0);
     (pad.left_x, pad.left_y) = (clamp(pad.left_x), clamp(pad.left_y));
     (pad.right_x, pad.right_y) = (clamp(pad.right_x), clamp(pad.right_y));
@@ -649,8 +702,12 @@ impl Hub {
         let c = controls();
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse(&c))
+            let mode = input_mode();
+            let pads: [_; PADS] = std::array::from_fn(|slot| {
+                if mode == InputMode::MouseKeyboard { None } else { source.pad(slot) }
+            });
+            if mode == InputMode::Pad { (pads, Vec::new(), Mouse::default()) }
+            else { (pads, source.keys(), source.mouse(&c)) }
         };
         for (present, pad) in self.present.iter().zip(&pads) {
             present.store(pad.is_some(), std::sync::atomic::Ordering::Relaxed);
@@ -1403,6 +1460,7 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         /// The mouse's velocity (counts a second) and when it was last read.
         mouse: (f32, f32, Option<Instant>),
+        wheel: WheelPulse,
         /// Sony pads on raw HID, in the slots XInput leaves free.
         hid: hid::devices::Pads,
         /// The slots XInput had a pad in at its last look.
@@ -1510,6 +1568,8 @@ mod host {
             if !focused() {
                 self.mouse.0 = 0.0;
                 self.mouse.1 = 0.0;
+                self.wheel = WheelPulse::default();
+                WHEEL.store(0, Relaxed);
                 return Mouse::default();
             }
             let buttons = [0x01_u8, 0x02, 0x04, 0x05, 0x06]
@@ -1517,15 +1577,16 @@ mod host {
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
+            let wheel = self.wheel.step(WHEEL.swap(0, Relaxed), now);
             if !c.mouse {
-                return Mouse { buttons, ..Default::default() };
+                return Mouse { buttons, wheel, ..Default::default() };
             }
             // Smoothed over about 25 ms: the title reads the pad once a frame.
             let a = (dt / 0.025).min(1.0);
             self.mouse.0 += (dx as f32 / dt - self.mouse.0) * a;
             self.mouse.1 += (dy as f32 / dt - self.mouse.1) * a;
             let (x, y) = mouse_stick(self.mouse.0, self.mouse.1, c);
-            Mouse { buttons, x, y }
+            Mouse { buttons, x, y, wheel }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -2159,5 +2220,27 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod stage47_input_tests {
+    use super::*;
+    #[test]
+    fn stage47_input_modes_and_wheel_pulses() {
+        assert_eq!(parse_input_mode(" MnK "), InputMode::MouseKeyboard);
+        assert_eq!(parse_input_mode("pad"), InputMode::Pad);
+        assert_eq!(parse_input_mode("unknown"), InputMode::Auto);
+        let mut p = WheelPulse::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert_eq!(p.step(60,at(0)), 0);
+        assert_eq!(p.step(180,at(1)), 1);
+        assert_eq!(p.step(0,at(60)), 1);
+        assert_eq!(p.step(0,at(81)), 0);
+        assert_eq!(p.step(0,at(161)), 1);
+        assert_eq!(p.step(0,at(241)), 0);
+        let mouse = Mouse { wheel: -1, ..Default::default() };
+        assert_ne!(fallback_with(&[], &mouse, &Controls::default()).buttons & RIGHT, 0);
     }
 }

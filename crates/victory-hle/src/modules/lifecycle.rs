@@ -400,7 +400,7 @@ fn keep_cursor(hwnd: HWND, active: bool) {
     use windows_sys::Win32::Foundation::POINT;
     // SAFETY: plain calls on our window; out structures of their sizes.
     unsafe {
-        if !active || !crate::modules::gameinput::controls().mouse {
+        if !active || !crate::modules::gameinput::mouse_camera() {
             wm::ClipCursor(std::ptr::null());
             return;
         }
@@ -425,6 +425,12 @@ extern "system" fn window_proc(
     }
     match message {
         wm::WM_INPUT => raw_mouse(lparam),
+        wm::WM_MOUSEWHEEL => {
+            // Only the foreground title can turn wheel motion into a pad reading.
+            if unsafe { wm::GetForegroundWindow() } == hwnd {
+                crate::modules::gameinput::mouse_wheel(i32::from((wparam >> 16) as u16 as i16));
+            }
+        }
         // (The low word: WA_INACTIVE is 0.)
         wm::WM_ACTIVATE => {
             let active = wparam & 0xFFFF != 0;
@@ -440,7 +446,7 @@ extern "system" fn window_proc(
             keep_cursor(hwnd, front);
         }
         // No cursor over the picture while the mouse turns the camera.
-        wm::WM_SETCURSOR if lparam & 0xFFFF == wm::HTCLIENT as isize && crate::modules::gameinput::controls().mouse => {
+        wm::WM_SETCURSOR if lparam & 0xFFFF == wm::HTCLIENT as isize && crate::modules::gameinput::mouse_camera() => {
             // SAFETY: a plain call.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return 1;

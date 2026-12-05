@@ -5,12 +5,12 @@
 
 /// Moved unchanged from `compose.rs` (used there under its old name).
 pub(crate) const COMPOSE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=4, b0), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=7, b0), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
 // `single`: one plane (the picture fitted into bars): no interface over it.
-cbuffer Fit : register(b0) { float2 span; uint fitted; uint single; };
+cbuffer Fit : register(b0) { float2 span; uint fitted; uint single; uint hdr; uint overlay_kind; float paper_white; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -18,6 +18,21 @@ V vs(uint id : SV_VertexID) {
     v.uv = float2((id << 1) & 2, id & 2);
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
+}
+// ST2084 transfer functions and BT.709 to BT.2020 transform, adapted from
+// Larp's GPL-3.0-or-later planes.rs. Blend premultiplied UI in linear light.
+float3 pq_to_nits(float3 pq) {
+    float3 p = pow(saturate(pq), 1.0 / 78.84375);
+    return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578125) * 10000.0;
+}
+float3 nits_to_pq(float3 nits) {
+    float3 p = pow(saturate(nits / 10000.0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+float3 to_2020(float3 c) {
+    return float3(dot(c, float3(0.6274039, 0.3292830, 0.0433131)),
+                  dot(c, float3(0.0690973, 0.9195404, 0.0113623)),
+                  dot(c, float3(0.0163914, 0.0880133, 0.8955953)));
 }
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
@@ -31,6 +46,14 @@ float4 ps(V v) : SV_Target {
     // (Blended over itself the picture came out rgb * (2 - alpha): up to
     // twice as bright where the title leaves its alpha below one.)
     float4 o = single != 0 ? float4(0, 0, 0, 0) : over.SampleLevel(smooth_, uv, 0);
+    if (hdr != 0) {
+        float a = saturate(o.a);
+        if (single != 0 || a <= 0.0) return float4(saturate(s.rgb), 1);
+        float3 unpremul = saturate(o.rgb / max(a, 1e-6));
+        float3 ui = overlay_kind == 2 ? pq_to_nits(unpremul) :
+            to_2020(overlay_kind == 1 ? unpremul : pow(unpremul, 2.2)) * paper_white;
+        return float4(nits_to_pq(pq_to_nits(s.rgb) * (1 - a) + ui * a), 1);
+    }
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;

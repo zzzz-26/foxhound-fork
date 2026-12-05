@@ -23,6 +23,8 @@
 
 #[cfg(windows)]
 mod console_insn;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod detour;
 mod crash;
 pub mod frame_rate;
 pub mod patch_groups;

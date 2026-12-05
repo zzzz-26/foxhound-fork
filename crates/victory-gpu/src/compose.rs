@@ -158,6 +158,13 @@ impl Composer {
                 span[1].to_bits(),
                 u32::from(span != [1.0, 1.0]),
                 u32::from(single),
+                u32::from(crate::hdr::hdr_active() && planes[0].1 == DXGI_FORMAT_R10G10B10A2_UNORM && back.GetDesc().Format == DXGI_FORMAT_R10G10B10A2_UNORM),
+                match planes[1].1 {
+                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 1,
+                    DXGI_FORMAT_R10G10B10A2_UNORM => 2,
+                    _ => 0,
+                },
+                crate::hdr::paper_white().to_bits(),
             ];
             list.SetGraphicsRoot32BitConstants(1, fit.len() as u32, fit.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(

@@ -46,6 +46,8 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    // Serializes experimental discardable warmups with synchronous callers.
+    make_gate: Mutex<()>,
     completion: Completion,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -239,6 +241,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            make_gate: Mutex::new(()),
             completion: Completion::default(),
             key,
             used: AtomicBool::new(false),
@@ -247,11 +250,49 @@ impl Pending {
         }
     }
 
+    fn discard_warm(&self) -> bool {
+        self.graphics.is_some() && !self.screen && !self.scene_input
+            && !self.used.load(Ordering::Relaxed)
+            && self.queue_state.load(Ordering::Relaxed) == MAKING
+    }
+
     pub(super) fn key(&self) -> &str {
         &self.key
     }
 
-    fn make(&self) {
+    fn make(&self) { self.make_impl(false); }
+
+    fn make_worker(&self) { self.make_impl(true); }
+
+    fn make_impl(&self, worker: bool) {
+        if lazy_pso() {
+            let _making = self.make_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if self.made.get().is_some() { return; }
+            let began = Instant::now();
+            super::blob_cache::begin();
+            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            if worker && made.is_some() && super::blob_cache::durable() {
+                // A first request and this decision share the queue lock.
+                // An ask before this decision keeps the PSO; one after it
+                // sees NOT_QUEUED and queues a new creation. Never discard
+                // compute, screen, first-scene or previously requested work.
+                let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                if self.discard_warm() {
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    drop(queue);
+                    drop(made);
+                    let n = RELEASED_WARM.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(released = n, "stage46 unrequested warm PSOs released (cumulative)");
+                    }
+                    return;
+                }
+            }
+            let _ = self.made.set(made);
+            self.completion.notify();
+            return;
+        }
         let mut published = false;
         self.made.get_or_init(|| {
             let began = Instant::now();
@@ -264,6 +305,13 @@ impl Pending {
             self.completion.notify();
         }
     }
+}
+
+static RELEASED_WARM: AtomicU64 = AtomicU64::new(0);
+fn lazy_pso() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::blob_cache::enabled()
+        && std::env::var_os("VICTORY_STAGE46_LAZY_PSO").is_some_and(|v| v == "1"))
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): left out on purpose
@@ -625,8 +673,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
+    if !p.used.load(Ordering::Relaxed) {
+        let first = if lazy_pso() {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            !p.used.swap(true, Ordering::Relaxed)
+        } else {
+            !p.used.swap(true, Ordering::Relaxed)
+        };
+        if first { super::library::note_used(&p.key); }
     }
     if p.made.get().is_none() {
         let frame = crate::frame::current();
@@ -1064,8 +1118,9 @@ fn workers() -> bool {
                                 tracing::info!(jobs = n, "stage40 requested compute lane claims (cumulative)");
                             }
                         }
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        let was_slow = p.was_slow.swap(false, Ordering::Relaxed);
+                        p.make_worker();
+                        if was_slow {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
                             AVAILABLE.notify_all();
@@ -1238,6 +1293,33 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn stage46_warm_release_only_unrequested_graphics() {
+        let mut p = Pending::new(Vec::new(), Some(Box::new(GraphicsState::default())));
+        p.screen = false;
+        p.scene_input = false;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(p.discard_warm());
+        p.used.store(true, Ordering::Relaxed);
+        assert!(!p.discard_warm());
+        p.used.store(false, Ordering::Relaxed);
+        p.screen = true;
+        assert!(!p.discard_warm());
+        p.screen = false;
+        p.scene_input = true;
+        assert!(!p.discard_warm());
+        p.scene_input = false;
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        assert!(!p.discard_warm());
+        let p = Arc::new(p);
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&p, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&p, &queue.pop(false, 1).unwrap()));
+        let compute = Pending::new(Vec::new(), None);
+        compute.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!compute.discard_warm());
     }
 
     #[test]

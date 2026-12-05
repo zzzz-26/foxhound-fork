@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ahead;
+#[cfg(any(all(windows, feature = "diagnostics"), test))]
+pub mod heapfeed_audit;
 #[cfg(any(windows, test))]
 mod memory_admission;
 #[cfg(windows)]
@@ -55,6 +57,8 @@ mod heap;
 mod heap_marks;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+pub mod hdr;
 /// Hardware ray tracing (`VICTORY_HW_RT=1`, off).
 pub mod hwrt;
 #[cfg(windows)]

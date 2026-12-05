@@ -16320,6 +16320,17 @@ impl Host {
         // chain's back buffer index is the one after it.
         present_aside::wait();
         // SAFETY: a live resource.
+        let hdr_output = crate::hdr::display_info().is_some();
+        // The title may supply the SDR interface before the HDR scene.
+        let (texture, state, overlay) = if hdr_output {
+            match overlay {
+                Some((other, other_state)) if unsafe {
+                    swap_format(other.GetDesc().Format) == Some(DXGI_FORMAT_R10G10B10A2_UNORM)
+                        && swap_format(texture.GetDesc().Format) != Some(DXGI_FORMAT_R10G10B10A2_UNORM)
+                } => (other, other_state, Some((texture, state))),
+                _ => (texture, state, overlay),
+            }
+        } else { (texture, state, overlay) };
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
@@ -16356,7 +16367,9 @@ impl Host {
             None
         };
         let format = if composite.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
+            if hdr_output && swap_format(desc.Format) == Some(DXGI_FORMAT_R10G10B10A2_UNORM) {
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            } else { DXGI_FORMAT_R8G8B8A8_UNORM }
         } else {
             let Some(format) = swap_format(desc.Format) else {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
@@ -16425,6 +16438,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    if crate::hdr::hdr_enabled() { crate::hdr::apply_swap_chain(&p.swap_chain, format); }
                     tracing::info!(
                         width,
                         height,
@@ -16639,9 +16653,13 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            p.panel.draw(self, copy, &back, (width, height), format);
             p.fps.frame(crate::streamline::generated_frames());
-            p.fps.draw(self, copy, &back, (width, height), format);
+            // The existing UI overlay shaders output SDR; do not blend those
+            // values directly into the PQ output.
+            if !crate::hdr::hdr_active() {
+                p.panel.draw(self, copy, &back, (width, height), format);
+                p.fps.draw(self, copy, &back, (width, height), format);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -16842,6 +16860,7 @@ impl Host {
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             } };
+            if crate::hdr::hdr_enabled() { crate::hdr::apply_swap_chain(&swap_chain, format); }
             if crate::streamline::present_proxy_active() { path = "Streamline's proxy"; }
             // Every chain, the plain one too: the system's Alt+Enter would take it to exclusive
             // full screen, which this presenter does not follow (its buffers are the picture's
@@ -16888,7 +16907,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-fn title_window() -> Option<HWND> {
+pub(crate) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
