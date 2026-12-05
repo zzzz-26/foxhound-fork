@@ -85,6 +85,7 @@ fn stage43_charge(card: bool, bytes: u64) -> Option<Option<Charge>> {
 }
 pub(crate) fn stage43_trim() {
     if !buffer_pool_on() || !stage43_bounded() { return; }
+    trim_card_warm();
     let critical = crate::residency::critical_commit() || crate::residency::physical_critical();
     let pressure = crate::residency::pressured();
     trim_shared_pool(pressure, critical);
@@ -105,6 +106,10 @@ pub(crate) fn stage43_log() {
     tracing::info!(shared_live_bytes = STAGE43_SHARED_LIVE.load(Ordering::Relaxed),
         card_live_bytes = STAGE43_CARD_LIVE.load(Ordering::Relaxed), shared_refused, card_refused,
         "stage43 bounded shared and card heaps (cumulative)");
+    if stage45_card_warm() {
+        let [requested, made, consumed, discarded] = CARD_WARM_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(requested, made, consumed, discarded, "stage45 device-local heap prewarm (cumulative)");
+    }
     if stage44_pool_reclaim() || stage44_large_card() {
         tracing::info!(unusable_shared_heaps = STAGE44_RECLAIMED.load(Ordering::Relaxed),
             large_card_placed = STAGE44_LARGE_PLACED.load(Ordering::Relaxed),
@@ -583,6 +588,122 @@ impl CardBumpPool {
 static CARD_POOL: Mutex<CardBumpPool> = Mutex::new(CardBumpPool::new());
 static LARGE_CARD_POOL: Mutex<CardBumpPool> = Mutex::new(CardBumpPool::new());
 
+// Stage 45: one ready large-card heap, charged to the existing local
+// budget even while the worker is preparing it. Never wait for the worker
+// in alloc_pooled_card, and never publish an incompletely admitted heap.
+fn stage45_card_warm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE45_CARD_PREWARM")) && stage44_large_card()
+}
+fn stage45_card_warm_allowed() -> bool {
+    !crate::residency::pressured() && !crate::residency::physical_stock_paused()
+        && !crate::residency::physical_critical() && !crate::residency::critical_commit()
+        && !crate::resource::over_budget()
+}
+struct CardWarm {
+    pending: bool,
+    ready: Option<(ID3D12Heap, u64)>,
+    retry_at: u64,
+}
+// SAFETY: only a free-threaded D3D12 heap behind CARD_WARM's lock.
+unsafe impl Send for CardWarm {}
+static CARD_WARM: Mutex<CardWarm> = Mutex::new(CardWarm { pending: false, ready: None, retry_at: 0 });
+// requested, made, consumed, discarded/refused
+static CARD_WARM_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+fn make_card_heap(device: &ID3D12Device, bytes: u64) -> Option<ID3D12Heap> {
+    let charge = stage43_charge(true, bytes)?;
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: bytes,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain heap creation and the same resident/mapped admission
+    // as the old synchronous path, completed before the heap is published.
+    unsafe { device.CreateHeap(&desc, &mut heap) }.ok()?;
+    let heap = heap?;
+    crate::host::resident(device, &heap).ok()?;
+    crate::host::mapped(device).ok()?;
+    if let Some(charge) = charge { attach_charge(&heap, charge).ok()?; }
+    POOL_STATS[STAT_CARD_HEAPS].fetch_add(1, Ordering::Relaxed);
+    crate::host::keep_high(device, &heap);
+    Some(heap)
+}
+struct CardWarmJob(ID3D12Device);
+// SAFETY: a COM reference to the free-threaded device.
+unsafe impl Send for CardWarmJob {}
+fn card_warm_worker() -> Option<&'static std::sync::mpsc::SyncSender<CardWarmJob>> {
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<CardWarmJob>>> = std::sync::OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CardWarmJob>(1);
+        std::thread::Builder::new().name("victory-card-warm".into()).spawn(move || {
+            while let Ok(CardWarmJob(device)) = rx.recv() {
+                let heap = if stage45_card_warm_allowed() { make_card_heap(&device, LARGE_CARD_BLOCK) } else { None };
+                let keep = heap.is_some() && stage45_card_warm_allowed();
+                let mut warm = CARD_WARM.lock().unwrap_or_else(|e| e.into_inner());
+                warm.pending = false;
+                if keep && warm.ready.is_none() {
+                    warm.ready = heap.map(|h| (h, crate::host::coarse_ms()));
+                    CARD_WARM_STATS[1].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    warm.retry_at = crate::host::coarse_ms().saturating_add(500);
+                    drop(warm);
+                    drop(heap);
+                    CARD_WARM_STATS[3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }).ok()?;
+        Some(tx)
+    }).as_ref()
+}
+fn stage45_should_card_warm(next: u16) -> bool {
+    next >= LARGE_CARD_SLOTS / 2 && next < LARGE_CARD_SLOTS
+}
+fn request_card_warm(device: &ID3D12Device) {
+    if !stage45_card_warm() || !stage45_card_warm_allowed() { return; }
+    let needs = LARGE_CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).active.iter()
+        .any(|(_, next)| stage45_should_card_warm(*next));
+    if !needs { return; }
+    let mut warm = CARD_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    if warm.pending || warm.ready.is_some() || crate::host::coarse_ms() < warm.retry_at { return; }
+    let Some(tx) = card_warm_worker() else { return; };
+    warm.pending = true;
+    if tx.try_send(CardWarmJob(device.clone())).is_ok() { CARD_WARM_STATS[0].fetch_add(1, Ordering::Relaxed); }
+    else { warm.pending = false; }
+}
+fn take_card_warm() -> Option<ID3D12Heap> {
+    if !stage45_card_warm() { return None; }
+    let (heap, at) = CARD_WARM.lock().unwrap_or_else(|e| e.into_inner()).ready.take()?;
+    if !stage45_card_warm_allowed() || crate::host::coarse_ms().saturating_sub(at) >= 1500 {
+        CARD_WARM_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    CARD_WARM_STATS[2].fetch_add(1, Ordering::Relaxed);
+    Some(heap)
+}
+fn trim_card_warm() {
+    if !stage45_card_warm() { return; }
+    let old = {
+        let mut warm = CARD_WARM.lock().unwrap_or_else(|e| e.into_inner());
+        if !stage45_card_warm_allowed() || warm.ready.as_ref().is_some_and(|(_, at)| crate::host::coarse_ms().saturating_sub(*at) >= 1500) {
+            warm.ready.take()
+        } else { None }
+    };
+    if old.is_some() { CARD_WARM_STATS[3].fetch_add(1, Ordering::Relaxed); }
+    drop(old);
+}
+
+#[test]
+fn stage45_card_warm_threshold() {
+    assert!(!stage45_should_card_warm(0));
+    assert!(!stage45_should_card_warm(LARGE_CARD_SLOTS / 2 - 1));
+    assert!(stage45_should_card_warm(LARGE_CARD_SLOTS / 2));
+    assert!(stage45_should_card_warm(LARGE_CARD_SLOTS - 1));
+    assert!(!stage45_should_card_warm(LARGE_CARD_SLOTS));
+}
+
+
 // The large class shares the existing 64 MiB lifetime cap, rather than
 // adding another budget. No new large heap is admitted under pressure.
 fn card_class(size: u64, large_on: bool) -> Option<(bool, u64, u16, usize)> {
@@ -616,33 +737,8 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
                 };
                 drop(old);
             }
-            let charge = stage43_charge(true, block_bytes)?;
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: block_bytes,
-                Properties: D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain heap creation (zero-initialized by D3D12) + residency sync once per 64 slots.
-            let made_heap = unsafe { host.device.CreateHeap(&desc, &mut heap) }.and_then(|()| {
-                let h = heap.as_ref().ok_or_else(windows::core::Error::empty)?;
-                crate::host::resident(&host.device, h)?;
-                crate::host::mapped(&host.device)?;
-                Ok(())
-            });
-            let Ok(()) = made_heap else {
-                return None;
-            };
-            let heap = heap?;
-            if let Some(charge) = charge { attach_charge(&heap, charge).ok()?; }
-            POOL_STATS[STAT_CARD_HEAPS].fetch_add(1, Ordering::Relaxed);
-            // (Its buffers are placed, and only a heap can be marked:
-            // `VICTORY_RESIDENCY_PRIORITY`.)
-            crate::host::keep_high(&host.device, &heap);
+            let heap = (if large { take_card_warm() } else { None })
+                .or_else(|| make_card_heap(&host.device, block_bytes))?;
             pool.lock().unwrap_or_else(|e| e.into_inner()).install(heap.clone(), slots, max_active);
             (heap, 0)
         }
@@ -666,7 +762,10 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
         return None;
     }
     POOL_STATS[STAT_CARD_BUFFERS].fetch_add(1, Ordering::Relaxed);
-    if large { STAGE44_LARGE_PLACED.fetch_add(1, Ordering::Relaxed); }
+    if large {
+        STAGE44_LARGE_PLACED.fetch_add(1, Ordering::Relaxed);
+        request_card_warm(&host.device);
+    }
     note_pool_progress();
     Some(b)
 }
@@ -684,6 +783,30 @@ fn trim_shared_pool(pressured: bool, critical: bool) {
 #[cfg(test)]
 mod stage43_tests {
     use super::*;
+    #[test]
+    #[ignore = "paced device-local heap allocation benchmark"]
+    fn stage45_card_prewarm_paced() {
+        let host = crate::host::host().expect("D3D12 host");
+        assert!(buffer_pool_on() && stage44_large_card());
+        let before = CARD_WARM_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let mut times = Vec::new();
+        for _ in 0..24 {
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                let began = std::time::Instant::now();
+                held.push(host.uav_buffer(4 << 20).expect("local buffer"));
+                times.push(began.elapsed().as_secs_f64()*1e6);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            drop(held);
+        }
+        times.sort_by(|a,b| a.total_cmp(b));
+        let [requested,made,consumed,discarded] = std::array::from_fn(|i| CARD_WARM_STATS[i].load(Ordering::Relaxed)-before[i]);
+        println!("STAGE45_CARD_WARM,n={},p50_us={:.3},p95_us={:.3},p99_us={:.3},sum_us={:.3},requested={requested},made={made},consumed={consumed},discarded={discarded},live_bytes={}",
+            times.len(),times[times.len()/2],times[(times.len()*95).div_ceil(100)-1],times[(times.len()*99).div_ceil(100)-1],times.iter().sum::<f64>(),STAGE43_CARD_LIVE.load(Ordering::Relaxed));
+        if stage45_card_warm() && consumed == 0 { println!("STAGE45_INCONCLUSIVE,no ready large heaps consumed"); }
+    }
+
     #[test]
     fn stage44_card_classes_keep_budgets_and_sizes() {
         assert_eq!(card_class(0,true),None);

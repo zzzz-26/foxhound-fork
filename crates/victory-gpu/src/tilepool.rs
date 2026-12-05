@@ -417,6 +417,39 @@ pub(crate) fn take(kind: Kind) -> Option<Tile> {
     Some(tile)
 }
 
+// Stage 45 reservation primitive. Do not publish a partial set of pages:
+// either the complete reservation exists or every acquired item is returned.
+// The caller must publish mappings only after success. This is presently
+// used by the offline multi-window test, not the gameplay write path.
+#[cfg(test)]
+fn stage45_reserve_all<T>(n: usize, mut take: impl FnMut() -> Option<T>, mut rollback: impl FnMut(T)) -> Option<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).ok()?;
+    for _ in 0..n {
+        match take() {
+            Some(item) => out.push(item),
+            None => {
+                for item in out { rollback(item); }
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+#[test]
+fn stage45_reserve_all_rolls_back() {
+    for fail_at in 0..=8 {
+        let mut taken = 0;
+        let mut returned = Vec::new();
+        let result = stage45_reserve_all(8, || {
+            if taken == fail_at { return None; }
+            let i = taken; taken += 1; Some(i)
+        }, |i| returned.push(i));
+        if fail_at == 8 { assert_eq!(result, Some((0..8).collect())); assert!(returned.is_empty()); }
+        else { assert!(result.is_none()); assert_eq!(returned, (0..fail_at).collect::<Vec<_>>()); }
+    }
+}
+
 /// A tile on its way back to its pool: it is put back when this is dropped,
 /// which `host::retire` does once every submission begun so far has
 /// finished.
@@ -989,4 +1022,85 @@ fn stage44_sparse_window_residency() {
         }
     }
     if completed == 0 { println!("STAGE44_INCONCLUSIVE,no supported sparse window cases"); }
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "standalone shared sparse pool benchmark and GPU write/readback verification"]
+fn stage45_sparse_many_windows() {
+    let host = host().expect("D3D12 host");
+    let kind = Kind::Plain;
+    if !usable(kind) { println!("STAGE45_INCONCLUSIVE,plain tiled resources unsupported"); return; }
+    const N: usize = 64;
+    const PAGES: u32 = 64;
+    const ACTIVE: usize = 8;
+    let virtual_bytes = N as u64 * u64::from(PAGES) * TILE;
+    let mut resources = Vec::new();
+    for _ in 0..N {
+        let Some(resource) = reserved_buffer(u64::from(PAGES)*TILE) else {
+            println!("STAGE45_INCONCLUSIVE,reserved buffer creation refused"); return;
+        };
+        resources.push(resource);
+    }
+    let began = std::time::Instant::now();
+    let Some(tiles) = stage45_reserve_all(N*ACTIVE, || take(kind), give_back) else {
+        println!("STAGE45_INCONCLUSIVE,whole tile reservation refused"); return;
+    };
+    let alloc_ms = began.elapsed().as_secs_f64()*1000.0;
+    let started = std::time::Instant::now();
+    let before = STATS[0].load(Ordering::Relaxed);
+    for (window,(resource,group)) in resources.iter().zip(tiles.chunks_exact(ACTIVE)).enumerate() {
+        let mut calls: Vec<Call> = Vec::new();
+        for (i,tile) in group.iter().enumerate() {
+            let page = (i as u32)*8;
+            let byte = ((window*ACTIVE+i)%251+1) as u8;
+            unsafe { std::ptr::write_bytes(tile.cpu(),byte,TILE as usize); }
+            let index = calls.iter().position(|c| c.heap.as_ref().is_some_and(|h| h.as_raw()==tile.heap.as_raw()));
+            let at = if let Some(i) = index { i } else {
+                calls.push(Call { heap: Some(tile.heap.clone()),kind: Some(kind),pages: Vec::new(),flags: Vec::new(),starts: Vec::new(),unmaps: 0 }); calls.len()-1
+            };
+            let c = &mut calls[at]; c.pages.push(page); c.flags.push(D3D12_TILE_RANGE_FLAG_NONE); c.starts.push(tile.tile_index);
+        }
+        for call in &calls { issue(host.queue(),resource,call); }
+    }
+    let map_ms = started.elapsed().as_secs_f64()*1000.0;
+    let map_calls = STATS[0].load(Ordering::Relaxed)-before;
+    let heap_bytes_now = KIND_STATS[kind.index()][3].load(Ordering::Relaxed)*heap_bytes();
+    let (src,data) = host.upload_buffer(TILE).expect("upload");
+    unsafe { std::ptr::write_bytes(data,0xd9,TILE as usize); }
+    // Write one previously admitted tile per window on the GPU. A separate
+    // fenced submission reads all populated pages plus one unmapped page.
+    crate::host::upcheck::run(host, |list| unsafe {
+        for resource in &resources { list.CopyBufferRegion(resource,0,&src,0,TILE); }
+    }).expect("sparse writes completed");
+    let bytes = N as u64 * (ACTIVE as u64+1) * TILE;
+    let back = host.read_back_buffer(bytes).expect("readback");
+    crate::host::upcheck::run(host, |list| unsafe {
+        for (window,resource) in resources.iter().enumerate() {
+            for i in 0..ACTIVE { list.CopyBufferRegion(&back,(window*(ACTIVE+1)+i) as u64*TILE,resource,i as u64*8*TILE,TILE); }
+            list.CopyBufferRegion(&back,(window*(ACTIVE+1)+ACTIVE) as u64*TILE,resource,TILE,TILE);
+        }
+    }).expect("sparse reads completed");
+    let mut ptr = std::ptr::null_mut();
+    unsafe {
+        back.Map(0,Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }),Some(&mut ptr)).unwrap();
+        assert!(!ptr.is_null());
+        for (j,chunk) in std::slice::from_raw_parts(ptr.cast::<u8>(),bytes as usize).chunks_exact(TILE as usize).enumerate() {
+            let window = j/(ACTIVE+1); let i = j%(ACTIVE+1);
+            let expected = if i == 0 { 0xd9 } else if i == ACTIVE { 0 } else { ((window*ACTIVE+i)%251+1) as u8 };
+            assert!(chunk.iter().all(|&b| b == expected),"window {window}, page {i}");
+        }
+        back.Unmap(0,Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+    }
+    for (window,tile) in tiles.iter().step_by(ACTIVE).enumerate() {
+        assert_eq!(unsafe { tile.cpu().read_volatile() },0xd9,"GPU-to-CPU tile {window}");
+    }
+    for resource in &resources {
+        let call = Call { heap: None,kind: None,pages: (0..ACTIVE).map(|i| i as u32*8).collect(),flags: vec![D3D12_TILE_RANGE_FLAG_NULL;ACTIVE],starts: vec![0;ACTIVE],unmaps: ACTIVE as u32 };
+        issue(host.queue(),resource,&call);
+    }
+    crate::host::upcheck::run(host, |_| {}).expect("all sparse unmaps completed");
+    for tile in tiles { give_back(tile); }
+    println!("STAGE45_SPARSE,windows={N},virtual_bytes={virtual_bytes},mapped_bytes={},pool_heap_bytes={heap_bytes_now},heap_granularity={},map_calls={map_calls},alloc_ms={alloc_ms:.3},map_ms={map_ms:.3},verified_bytes={bytes}",N as u64*ACTIVE as u64*TILE,heap_bytes());
 }

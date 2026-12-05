@@ -660,6 +660,7 @@ fn sweep() {
         send::trim_adaptive();
         upload_blocks::trim();
         crate::pooled::stage43_trim();
+        stage45_trim_args();
         if crate::residency::pressured() {
             trim_spare_chunks(if crate::residency::critical_commit() { 0 } else { spare_warm() });
             crate::texback::trim_pool();
@@ -1900,6 +1901,100 @@ mod tests;
 static BATCH_SPARES: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
 /// How many of them are kept (64 KiB each; the system counts 256 KiB).
 const BATCH_SPARES_KEPT: usize = 512;
+
+// Stage 45: only a completed, reset recording returns its indirect scratch.
+// The next recorder receives a whole COMMON-state resource, not an alias
+// of its allocation. Keep a bounded shared warm stock instead of one
+// high-watermark allocation per physical recorder.
+static STAGE45_ARGS: Mutex<(Vec<(ID3D12Resource, u64)>, u64)> = Mutex::new((Vec::new(), 0));
+// hits, misses, returns, refused, trim bytes
+static STAGE45_ARGS_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+fn stage45_shared_args() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    if crate::replay::record::on() { return false; }
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE45_SHARED_ARGS"))
+}
+fn stage45_args_limit(pressure: bool, critical: bool, over: bool) -> u64 {
+    if critical { 0 } else if pressure || over { 16 << 20 } else { 64 << 20 }
+}
+fn stage45_args_cap() -> u64 {
+    stage45_args_limit(crate::residency::pressured(),
+        crate::residency::critical_commit() || crate::residency::physical_critical(),
+        crate::resource::over_budget())
+}
+// Best fit with a bounded excess; never pin an arbitrarily large buffer
+// to a small recording merely because it happens to be in the stock.
+fn stage45_args_pick(sizes: impl Iterator<Item = u64>, needed: u64) -> Option<usize> {
+    sizes.enumerate().filter(|&(_, cap)| cap >= needed && cap <= needed.saturating_mul(2))
+        .min_by_key(|&(_, cap)| cap).map(|(i, _)| i)
+}
+fn stage45_take_args(needed: u64) -> Option<(ID3D12Resource, u64)> {
+    let mut stock = STAGE45_ARGS.lock().unwrap_or_else(|e| e.into_inner());
+    let picked = stage45_args_pick(stock.0.iter().map(|(_, cap)| *cap), needed);
+    if let Some(i) = picked {
+        let found = stock.0.swap_remove(i);
+        stock.1 -= found.1;
+        STAGE45_ARGS_STATS[0].fetch_add(1, Ordering::Relaxed);
+        Some(found)
+    } else {
+        STAGE45_ARGS_STATS[1].fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+fn stage45_give_args(item: (ID3D12Resource, u64)) {
+    let cap = stage45_args_cap();
+    let mut stock = STAGE45_ARGS.lock().unwrap_or_else(|e| e.into_inner());
+    if item.1 <= (4 << 20) && stock.1.saturating_add(item.1) <= cap && stock.0.len() < 256 {
+        stock.1 += item.1;
+        stock.0.push(item);
+        STAGE45_ARGS_STATS[2].fetch_add(1, Ordering::Relaxed);
+    } else {
+        STAGE45_ARGS_STATS[3].fetch_add(1, Ordering::Relaxed);
+        drop(stock);
+        // Already completed and reset; do not keep another reference.
+        drop(item);
+    }
+}
+fn stage45_trim_args() {
+    if !stage45_shared_args() { return; }
+    let cap = stage45_args_cap();
+    let mut gone = Vec::new();
+    {
+        let mut stock = STAGE45_ARGS.lock().unwrap_or_else(|e| e.into_inner());
+        while stock.1 > cap {
+            let Some(i) = stock.0.iter().enumerate().max_by_key(|(_, item)| item.1).map(|(i, _)| i) else { break; };
+            let (buffer, bytes) = stock.0.swap_remove(i);
+            stock.1 -= bytes;
+            STAGE45_ARGS_STATS[4].fetch_add(bytes, Ordering::Relaxed);
+            gone.push(buffer);
+        }
+    }
+    retire_resources(gone);
+}
+#[cfg(test)]
+pub(crate) fn stage45_args_stats() -> [u64; 5] {
+    STAGE45_ARGS_STATS.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+fn stage45_args_log() {
+    if !stage45_shared_args() { return; }
+    let [hits, misses, returned, refused, trimmed_bytes] = STAGE45_ARGS_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let (idle, idle_bytes) = { let s = STAGE45_ARGS.lock().unwrap_or_else(|e| e.into_inner()); (s.0.len(), s.1) };
+    tracing::info!(hits, misses, returned, refused, trimmed_bytes, idle, idle_bytes,
+        "stage45 shared indirect argument scratch (cumulative)");
+}
+
+#[test]
+fn stage45_args_best_fit_and_caps() {
+    assert_eq!(stage45_args_pick([64, 128, 256, 128].into_iter(), 100), Some(1));
+    assert_eq!(stage45_args_pick([64, 256].into_iter(), 100), None);
+    assert_eq!(stage45_args_pick([64, 128].into_iter(), 64), Some(0));
+    assert_eq!(stage45_args_limit(false, false, false), 64 << 20);
+    assert_eq!(stage45_args_limit(true, false, false), 16 << 20);
+    assert_eq!(stage45_args_limit(false, false, true), 16 << 20);
+    assert_eq!(stage45_args_limit(false, true, false), 0);
+}
+
 
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
@@ -12816,9 +12911,12 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
+        let (buffer, capacity) = if stage45_shared_args() {
+            if let Some(found) = stage45_take_args(alloc) { found }
+            else { (host()?.uav_buffer(alloc)?, alloc) }
+        } else { (host()?.uav_buffer(alloc)?, alloc) };
+        name(&buffer, || format!("indirect arguments {capacity:#x}"));
+        let old = slot.replace((buffer.clone(), capacity));
         drop(slot);
         if let Some((old_buf, _)) = old {
             // It ends the list common, as every scratch buffer does.
@@ -12826,6 +12924,15 @@ impl HostList {
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// Called only by list::recycle, after the completed recording has
+    /// been reset. close() restored its scratch to COMMON and the GPU
+    /// fence and reset have removed both execution and recording uses.
+    pub(crate) fn stage45_return_indirect_scratch(&self) {
+        if !stage45_shared_args() { return; }
+        let item = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(item) = item { stage45_give_args(item); }
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer
@@ -15301,6 +15408,7 @@ impl Meter {
                 tracing::info!(selected_groups, selected_pieces, "stage43 PC-backed hash geometry (cumulative)");
             }
             crate::pooled::stage43_log();
+            stage45_args_log();
             hash_coverage::line(frames);
             log_descriptor_dirty();
             phase_times::line();

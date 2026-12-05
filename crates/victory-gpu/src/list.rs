@@ -528,6 +528,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
+        host.stage45_return_indirect_scratch();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < caps.0 && idle.1.saturating_add(bytes) <= caps.1 {
@@ -575,6 +576,7 @@ fn recycle_batched(lists: Vec<Detached>, ran: &[usize], caps: (usize, u64)) {
                 continue;
             }
             host.reset();
+            host.stage45_return_indirect_scratch();
             let bytes = host.scratch_kept();
             batch.push(Idle(host, bytes, crate::host::coarse_ms()));
         }
@@ -697,6 +699,51 @@ mod stage44_tests {
         run(host, lists, order);
         verify(&back, 256, 0x39);
         println!("STAGE44_PRIVATE_COPY,verified_bytes=1024,split_waits=1,repeated_empty=1");
+    }
+
+    #[test]
+    #[ignore = "standalone D3D12 indirect scratch residency and GPU-copy benchmark"]
+    fn stage45_indirect_scratch_population() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("D3D12 host");
+        let n = 32usize;
+        let batch = 4usize;
+        let (src, data) = host.upload_buffer(256).expect("upload");
+        unsafe { std::ptr::write_bytes(data, 0x75, 256); }
+        let back = host.read_back_buffer(n as u64 * 256).expect("readback");
+        let lists: Vec<_> = (0..n).map(|_| host.new_list().expect("recorder")).collect();
+        let base = crate::copystat::process_memory().1;
+        let began = std::time::Instant::now();
+        let mut resources = std::collections::BTreeSet::new();
+        let before = crate::host::stage45_args_stats();
+        for start in (0..n).step_by(batch) {
+            for (i, list) in lists[start..start+batch].iter().enumerate() {
+                let scratch = list.indirect_scratch(1 << 20).expect("indirect scratch");
+                resources.insert(scratch.as_raw() as usize);
+                // The scratch is in COMMON and the recorded copy returns it
+                // to COMMON. All uses complete before reset and return.
+                unsafe {
+                    list.list.ResourceBarrier(&[crate::host::transition(&scratch,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.list.CopyBufferRegion(&scratch,0,&src,0,256);
+                    list.list.ResourceBarrier(&[crate::host::transition(&scratch,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.list.CopyBufferRegion(&back,(start+i) as u64 * 256,&scratch,0,256);
+                    list.list.ResourceBarrier(&[crate::host::transition(&scratch,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                list.close();
+            }
+            let runs: Vec<_> = lists[start..start+batch].iter().collect();
+            host.execute(&runs);
+            for list in runs { list.reset(); list.stage45_return_indirect_scratch(); }
+        }
+        verify(&back, n * 256, 0x75);
+        let memory = crate::copystat::process_memory().1 as i128 - base as i128;
+        let after = crate::host::stage45_args_stats();
+        let hits = after[0]-before[0];
+        println!("STAGE45_ARGS,lists={n},batch={batch},distinct_resource_addresses={},hits={hits},misses={},returned={},refused={},private_delta={memory},elapsed_ms={:.3}",resources.len(),after[1]-before[1],after[2]-before[2],after[3]-before[3],began.elapsed().as_secs_f64()*1000.0);
+        if crate::switch::on("VICTORY_STAGE45_SHARED_ARGS") && hits == 0 {
+            println!("STAGE45_INCONCLUSIVE,scratch reuse not observed (pressure or unsupported configuration)");
+        }
     }
 
     #[test]
