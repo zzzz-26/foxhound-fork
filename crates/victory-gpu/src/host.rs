@@ -658,6 +658,7 @@ fn sweep() {
         phase.next("sweep: trim idle upload pools");
         crate::shadow::trim_idle_snapshots();
         send::trim_adaptive();
+        upload_blocks::trim();
         if crate::residency::pressured() {
             trim_spare_chunks(if crate::residency::critical_commit() { 0 } else { spare_warm() });
             crate::texback::trim_pool();
@@ -4139,6 +4140,72 @@ pub(crate) fn card_hash_parallel_source(source: &str, lanes: u32) -> String {
         )
 }
 
+/// Experimental: retain the exact wider hash's logical stripes and tree,
+/// but use fewer physical workers. This is not the 64-stripe hash. Baselines,
+/// flags and CPU torn-fetch verification must stay interchangeable.
+pub(crate) fn card_hash_folded_source(source: &str, lanes: u32, threads: u32) -> String {
+    assert!(matches!(lanes, 128 | 256) && matches!(threads, 64 | 128 | 256) && threads <= lanes);
+    if threads == lanes { return card_hash_parallel_source(source, lanes); }
+    let raw = card_hash_parallel_source(source, lanes);
+    let begin = raw.find("    // Independent stripes,").expect("wide hash body");
+    let end = raw.find("    if (compare != 0u) {").expect("hash output");
+    let stripes = lanes / threads;
+    let body = format!(r#"
+    const uint stride = {lanes}u * 16u;
+    [unroll]
+    for (uint stripe = 0u; stripe < {stripes}u; ++stripe) {{
+        uint logical = thread + stripe * {threads}u;
+        h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + logical;
+        at = lo + logical * 16u;
+        [loop]
+        for (; at + 3u * stride < hi; at += 4u * stride) {{
+            uint4 a = now.Load4(at);
+            uint4 b = now.Load4(at + stride);
+            uint4 c = now.Load4(at + 2u * stride);
+            uint4 d = now.Load4(at + 3u * stride);
+            h = (h ^ a) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+            h = (h ^ b) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+            h = (h ^ c) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+            h = (h ^ d) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }}
+        [loop]
+        for (; at < hi; at += stride) {{
+            h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }}
+        parts[logical] = h;
+    }}
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint span = {lanes}u / 2u; span > 0u; span >>= 1u) {{
+        [unroll]
+        for (uint stripe = 0u; stripe < {stripes}u; ++stripe) {{
+            uint logical = thread + stripe * {threads}u;
+            if (logical < span) {{
+                uint4 x = (parts[logical] ^ parts[logical + span]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+                parts[logical] = x.yzwx ^ (x >> 15);
+            }}
+        }}
+        GroupMemoryBarrierWithGroupSync();
+    }}
+    if (thread != 0u) return;
+    h = parts[0];
+"#);
+    format!("{}{}{}", &raw[..begin], body, &raw[end..]).replace(
+        &format!("numthreads({lanes}, 1, 1)"), &format!("numthreads({threads}, 1, 1)"))
+}
+
+fn stage42_hash_threads(lanes: u32) -> u32 {
+    static THREADS: OnceLock<u32> = OnceLock::new();
+    let threads = *THREADS.get_or_init(|| std::env::var("VICTORY_STAGE42_HASH_THREADS").ok()
+        .and_then(|v| v.parse::<u32>().ok()).filter(|&v| matches!(v, 64 | 128 | 256)).unwrap_or(0));
+    if lanes > 64 && threads != 0 && threads < lanes { threads } else { lanes }
+}
+
 #[cfg(test)]
 pub(crate) fn piece_hash_parallel(bytes: &[u8], lanes: u32) -> u32 {
     torn::hash_parallel(bytes, lanes as usize)
@@ -7091,6 +7158,8 @@ mod torn;
 mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
+mod upload_blocks;
+mod compare_groups;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_stamps, stamp_sent};
 #[cfg(feature = "diagnostics")]
@@ -7636,11 +7705,11 @@ impl Host {
         let fast = crate::switch::on("VICTORY_CARD_HASH_FAST");
         let tree = card_hash_tree();
         let lanes = card_hash_lanes();
-        let source = |s: &str, batch: bool| {
+        let source = |s: &str, batch: bool, threads: u32| {
             let raw = if lanes == 64 {
                 card_hash_source(s, fast, tree)
             } else {
-                card_hash_parallel_source(s, lanes)
+                card_hash_folded_source(s, lanes, threads)
             };
             if victory_shader::emit::dirty_descriptor_audit() {
                 card_descriptor_dirty_source(&raw, batch)
@@ -7650,18 +7719,25 @@ impl Host {
                 raw
             }
         };
-        let code = compile(
-            &source(CARD_COMPARE, false),
-            windows::core::s!("card compare"),
-        )?;
-        let batch_code = compile(
-            &source(CARD_COMPARE_BATCH, true),
-            windows::core::s!("card compare batch"),
-        )?;
+        let pair = |threads| -> windows::core::Result<(ID3DBlob, ID3DBlob)> {
+            Ok((compile(&source(CARD_COMPARE, false, threads), windows::core::s!("card compare"))?,
+                compile(&source(CARD_COMPARE_BATCH, true, threads), windows::core::s!("card compare batch"))?))
+        };
+        let mut threads = stage42_hash_threads(lanes);
+        let (code, batch_code) = match pair(threads) {
+            Ok(pair) => pair,
+            Err(e) if threads != lanes => {
+                tracing::warn!(error = %e, threads, lanes, "stage42 folded hash compile failed; using original threads");
+                threads = lanes;
+                pair(threads)?
+            }
+            Err(e) => return Err(e),
+        };
         tracing::info!(
             fast,
             tree,
             lanes,
+            threads,
             "card hash variant (VICTORY_CARD_HASH_FAST / VICTORY_CARD_HASH_TREE / VICTORY_CARD_HASH_LANES)"
         );
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
@@ -8348,7 +8424,7 @@ impl Host {
                     if card_batch() {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
                         // for one batched dispatch per copy and mode.
-                        #[derive(PartialEq, Eq)]
+                        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
                         struct BatchKey {
                             buf_gpu: u64,
                             before_gpu: u64,
@@ -8357,7 +8433,8 @@ impl Host {
                             mode: u32,
                             gate: (u32, u32),
                         }
-                        let mut groups: Vec<(BatchKey, u64, Vec<usize>)> = Vec::new();
+                        let mut groups = compare_groups::Groups::new(
+                            compare_groups::enabled() && plan.ranges.len() >= 32, plan.ranges.len());
                         for (idx, r) in plan.ranges.iter().enumerate() {
                             let Some((span, _)) = r.job() else {
                                 continue;
@@ -8383,19 +8460,12 @@ impl Host {
                                     descriptor_proof && flown,
                                 ),
                             };
-                            if let Some((_, pieces, indices)) =
-                                groups.iter_mut().find(|(k, _, _)| *k == key)
-                            {
-                                *pieces += u64::from(span.pieces);
-                                indices.push(idx);
-                            } else {
-                                groups.push((key, u64::from(span.pieces), vec![idx]));
-                            }
+                            groups.add(key, u64::from(span.pieces), idx);
                         }
                         let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
                         let mut bound_batch: Option<bool> = None;
                         let mut last_bound = (0u64, 0u64);
-                        for (key, total_pieces_u64, indices) in groups {
+                        for (key, total_pieces_u64, indices) in groups.finish() {
                             let batch_pieces = (indices.len() > 1)
                                 .then(|| u32::try_from(total_pieces_u64).ok())
                                 .flatten()
@@ -14818,6 +14888,11 @@ impl Host {
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        if let Some((buffer, data)) = upload_blocks::alloc(self, size, false) {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&buffer, || "an upload buffer (placed)".into());
+            return Some((buffer, data));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -14877,6 +14952,11 @@ impl Host {
     pub(crate) fn writeback_upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        if let Some((buffer, data)) = upload_blocks::alloc(self, size, true) {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&buffer, || "a write-back upload buffer (placed)".into());
+            return Some((buffer, data));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -15155,6 +15235,7 @@ impl Meter {
                 tracing::info!(avoided, added, "stage16 lazy baseline hash jobs");
             }
             log_hash_census(frames);
+            upload_blocks::log();
             hash_coverage::line(frames);
             log_descriptor_dirty();
             phase_times::line();

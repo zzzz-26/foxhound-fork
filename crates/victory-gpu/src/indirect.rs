@@ -779,14 +779,14 @@ void main() {
 
     #[test]
     fn stage15_wide_hash_matches_cpu_and_detects_changes() {
-        for lanes in [128, 256] { card_compare_store_cases_lanes(false, false, lanes); }
+        for lanes in [128, 256] { card_compare_store_cases_lanes(false, false, lanes, lanes); }
     }
 
-    fn card_compare_store_cases(fast: bool, tree: bool) { card_compare_store_cases_lanes(fast, tree, 64); }
+    fn card_compare_store_cases(fast: bool, tree: bool) { card_compare_store_cases_lanes(fast, tree, 64, 64); }
 
-    fn card_compare_store_cases_lanes(fast: bool, tree: bool, lanes: u32) {
+    fn card_compare_store_cases_lanes(fast: bool, tree: bool, lanes: u32, threads: u32) {
         let mut warp = WarpHarness::new().expect("WARP adapter required for compare correctness");
-        let source = if lanes == 64 { crate::host::card_hash_source(crate::host::CARD_COMPARE, fast, tree) } else { crate::host::card_hash_parallel_source(crate::host::CARD_COMPARE, lanes) };
+        let source = if lanes == 64 { crate::host::card_hash_source(crate::host::CARD_COMPARE, fast, tree) } else { crate::host::card_hash_folded_source(crate::host::CARD_COMPARE, lanes, threads) };
         let compare = compile_cs(&warp.device, &source).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
@@ -876,16 +876,16 @@ void main() {
 
     #[test]
     fn stage15_wide_hash_partial_and_batch() {
-        for lanes in [128, 256] { card_compare_pair_lanes(false, false, false, lanes); }
+        for lanes in [128, 256] { card_compare_pair_lanes(false, false, false, lanes, lanes); }
     }
 
-    fn card_compare_pair(single_fast: bool, batch_fast: bool, tree: bool) { card_compare_pair_lanes(single_fast, batch_fast, tree, 64); }
+    fn card_compare_pair(single_fast: bool, batch_fast: bool, tree: bool) { card_compare_pair_lanes(single_fast, batch_fast, tree, 64, 64); }
 
-    fn card_compare_pair_lanes(single_fast: bool, batch_fast: bool, tree: bool, lanes: u32) {
+    fn card_compare_pair_lanes(single_fast: bool, batch_fast: bool, tree: bool, lanes: u32, batch_threads: u32) {
         let mut warp = WarpHarness::new().expect("WARP adapter required for compare correctness");
-        let source = |s,fast| if lanes == 64 { crate::host::card_hash_source(s, fast, tree) } else { crate::host::card_hash_parallel_source(s, lanes) };
-        let single = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE, single_fast)).expect("CARD_COMPARE must compile");
-        let batch = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE_BATCH, batch_fast)).expect("CARD_COMPARE_BATCH must compile");
+        let source = |s,fast,threads| if lanes == 64 { crate::host::card_hash_source(s, fast, tree) } else { crate::host::card_hash_folded_source(s, lanes, threads) };
+        let single = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE, single_fast, lanes)).expect("CARD_COMPARE must compile");
+        let batch = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE_BATCH, batch_fast, batch_threads)).expect("CARD_COMPARE_BATCH must compile");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 6;
         const SKEW: u32 = 4096;
@@ -968,25 +968,44 @@ void main() {
         run_both(&mut warp, scattered, 2);
     }
 
+    #[test]
+    fn stage42_folded_hash_full_partial_and_batch() {
+        for (lanes, threads) in [(128,64),(256,64),(256,128)] {
+            card_compare_store_cases_lanes(false, false, lanes, threads);
+            // Single pass uses the original full-width shader. Batched pass
+            // must agree on all 128 bits and on flags, including edge pieces.
+            card_compare_pair_lanes(false, false, false, lanes, threads);
+        }
+    }
+
     /// Hardware GPU timestamp comparison. No title, no per-list timing mode.
     /// Each variant initializes its own hash state before timing mode 1 or 2.
     #[test]
     #[ignore = "hardware GPU measurement; run with the game closed"]
     fn card_compare_stage4_costs() {
-        card_compare_costs_variants(&[("baseline",false,false,64),("fast",true,false,64),("tree",false,true,64),("fast-tree",true,true,64)],"STAGE4_GPU");
+        card_compare_costs_variants(&[("baseline",false,false,64,64),("fast",true,false,64,64),("tree",false,true,64,64),("fast-tree",true,true,64,64)],"STAGE4_GPU");
     }
 
     #[test]
     #[ignore = "hardware GPU measurement; run with the game closed"]
     fn stage15_card_hash_costs() {
-        card_compare_costs_variants(&[("fast64",true,false,64),("wide128",false,false,128),("wide256",false,false,256)],"STAGE15_GPU");
+        card_compare_costs_variants(&[("fast64",true,false,64,64),("wide128",false,false,128,128),("wide256",false,false,256,256)],"STAGE15_GPU");
     }
 
-    fn card_compare_costs_variants(variants: &[(&str,bool,bool,u32)], label: &str) {
+    /// Compare execution geometries without changing the digest, unlike Stage 15.
+    #[test]
+    #[ignore = "hardware GPU measurement; keep the game closed"]
+    fn stage42_same_digest_hash_costs() {
+        card_compare_costs_variants(&[("logical256_physical256",false,false,256,256),
+            ("logical256_physical128",false,false,256,128),
+            ("logical256_physical64",false,false,256,64)], "STAGE42_HASH");
+    }
+
+    fn card_compare_costs_variants(variants: &[(&str,bool,bool,u32,u32)], label: &str) {
         let mut gpu = WarpHarness::on(false).expect("hardware D3D12 adapter required");
-        let psos: Vec<_> = variants.iter().map(|&(_,fast,tree,lanes)| {
+        let psos: Vec<_> = variants.iter().map(|&(_,fast,tree,lanes,threads)| {
             let source = if lanes == 64 { crate::host::card_hash_source(crate::host::CARD_COMPARE,fast,tree) }
-                else { crate::host::card_hash_parallel_source(crate::host::CARD_COMPARE,lanes) };
+                else { crate::host::card_hash_folded_source(crate::host::CARD_COMPARE,lanes,threads) };
             compile_cs(&gpu.device,&source).expect("compare shader")
         }).collect();
         const BYTES: u64 = 256 << 20;
