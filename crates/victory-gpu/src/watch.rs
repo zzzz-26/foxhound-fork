@@ -264,6 +264,37 @@ impl Journal {
         }
     }
 
+    /// Same journal snapshot, restricted to writes newer than a proven
+    /// consumer version. Never use this to infer that unqueried memory is clean.
+    fn written_after_into(&self, first: usize, last: usize, after: u64, out: &mut Vec<(usize, u64)>) {
+        self.written_after_indexed(first, last, after, refresh_epoch(), out);
+    }
+
+    fn written_after_indexed(&self, first: usize, last: usize, after: u64, epoch_index: bool, out: &mut Vec<(usize, u64)>) {
+        if after == 0 {
+            self.written_in_into(first, last, out);
+            return;
+        }
+        out.clear();
+        if first >= last || self.latest_write <= after { return; }
+        if last - first <= 4 {
+            for page in first..last {
+                if let Some(&w) = self.written_fast.get(&page) && w > after { out.push((page, w)); }
+            }
+        } else if epoch_index && last - first >= 32 {
+            // Epoch maxima are conservative, including out-of-order notes.
+            // A missing region has never had a recorded write.
+            for (&region, &latest) in self.epochs.range(first / EPOCH_PAGES..=(last - 1) / EPOCH_PAGES) {
+                if latest <= after { continue; }
+                let lo = first.max(region * EPOCH_PAGES);
+                let hi = last.min((region + 1).saturating_mul(EPOCH_PAGES));
+                out.extend(self.written.range(lo..hi).filter(|(_, w)| **w > after).map(|(&p, &w)| (p, w)));
+            }
+        } else {
+            out.extend(self.written.range(first..last).filter(|(_, w)| **w > after).map(|(&p, &w)| (p, w)));
+        }
+    }
+
     /// How many of the pages `[first, last)` were written after asking
     /// `since` (all of them for 0): [`any_written_after`]'s count.
     fn written_after_count(&self, first: usize, last: usize, since: u64) -> usize {
@@ -1285,6 +1316,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// Like [`writes`], writing the `(page number, asking)` entries into `out` to
 /// avoid per-call heap allocations on hot refresh paths.
 pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    writes_into_after(start, end, guarded, 0, out)
+}
+
+/// The same asking, guard and journal publication as `writes_into`, but omit
+/// historical entries at or before `after` from the returned vector. The caller
+/// must revalidate its range version before consuming a filtered answer.
+pub(crate) fn writes_into_after(start: usize, end: usize, guarded: bool, after: u64, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     out.clear();
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
@@ -1296,7 +1334,7 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal, out: &mut Vec<(usize, u64)>| -> Option<u64> {
         if j.ahead_contains(first, last) {
-            j.written_in_into(first, last, out);
+            j.written_after_into(first, last, after, out);
             Some(j.ahead_asked)
         } else {
             None
@@ -1313,7 +1351,7 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
         let j = journal();
-        j.written_in_into(first, last, out);
+        j.written_after_into(first, last, after, out);
         return Some(next_asking());
     }
     // Asked, and the answer noted, with the range held: nothing else asks
@@ -1354,7 +1392,7 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
     if pages.is_empty() {
         // Nothing to note: the others may go on reading.
         let j = journal();
-        j.written_in_into(first, last, out);
+        j.written_after_into(first, last, after, out);
         return Some(next_asking());
     }
     let now = {
@@ -1363,7 +1401,7 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        j.written_in_into(first, last, out);
+        j.written_after_into(first, last, after, out);
         now
     };
     // Noted: what the guards made clean of it is known by its bits from
@@ -2926,6 +2964,22 @@ impl Guards {
         self.opened.insert(block, (at, hot));
     }
 
+    // A physical remap is usually one 64 KiB block. Walking the entire
+    // hot-fault table under GUARDS for every unmap AND map stalls unrelated
+    // refreshes. Use exact keyed removal for small ranges; retain the old
+    // scan for large ranges, including its treatment of zero-duration rests.
+    fn forget_hot_in(&mut self, range: std::ops::Range<usize>, indexed: bool) {
+        if indexed && range.end.saturating_sub(range.start) <= self.opened.len().min(256) {
+            for block in range {
+                if self.opened.get(&block).is_some_and(|(_, hot)| !hot.is_zero()) {
+                    self.opened.remove(&block);
+                }
+            }
+        } else {
+            self.opened.retain(|block, (_, hot)| hot.is_zero() || !range.contains(block));
+        }
+    }
+
     /// `block`'s page is guarded together with its other views ([`ALIASED`]
     /// first).
     fn alias(&mut self, block: usize) {
@@ -2937,6 +2991,28 @@ impl Guards {
         if self.aliased.remove(block) {
             ALIASED.clear(block);
         }
+    }
+}
+
+#[test]
+fn stage40_hot_range_forgetting_matches_full_scan() {
+    let make = || Guards {
+        protected: Blocks::new(), clean: Blocks::new(), absent: Blocks::new(),
+        held: Blocks::new(), foreign: BTreeSet::new(), kernel: Vec::new(),
+        changing: Vec::new(), aliased: Blocks::new(), opened: Default::default(),
+    };
+    let mut a = make();
+    let mut b = make();
+    let now = std::time::Instant::now();
+    for i in 0..1024 {
+        let hot = std::time::Duration::from_millis(if i % 3 == 0 { 0 } else { 50 });
+        a.opened.insert(i, (now, hot));
+        b.opened.insert(i, (now, hot));
+    }
+    for range in [10..11, 11..14, 100..100, 100..350, 400..1024, 2000..2010] {
+        a.forget_hot_in(range.clone(), true);
+        b.forget_hot_in(range, false);
+        assert_eq!(a.opened, b.opened);
     }
 }
 
@@ -4502,7 +4578,8 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     }
     // What the title wrote again and again there was another page ([`hot`]).
     if hot().is_some() || cfg!(test) {
-        g.opened.retain(|block, (_, hot)| hot.is_zero() || !range.contains(block));
+        static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        g.forget_hot_in(range, *INDEXED.get_or_init(|| crate::switch::on("VICTORY_STAGE40_HOT_RANGE")));
     }
     g
 }
@@ -4888,6 +4965,31 @@ pub(crate) mod test_books {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    #[test]
+    fn stage41_filtered_journal_matches_full_answer() {
+        // Local journal; no real memory mappings or process-global state.
+        let mut j = Journal { latest_write: 0, version: 0, versions: BTreeMap::new(), epochs: BTreeMap::new(),
+            written: BTreeMap::new(), written_fast: Default::default(), parts: Default::default(),
+            ahead: Vec::new(), ahead_asked: 0, kept: false };
+        for (page, stamp) in [(0, 6), (1, 2), (255, 9), (256, 4), (511, 7), (512, 11), (1000, 3)] {
+            j.latest_write = j.latest_write.max(stamp);
+            note_epoch(&mut j.epochs, page, stamp);
+            j.written.insert(page, stamp);
+            j.written_fast.insert(page, stamp);
+        }
+        let mut out = Vec::new();
+        for (first, last) in [(0, 3), (0, 1024), (2, 512), (255, 257), (512, 1001), (6, 6)] {
+            for after in 0..=12 {
+                let expected: Vec<_> = j.written.range(first..last).filter(|(_, stamp)| after == 0 || **stamp > after)
+                    .map(|(&p, &stamp)| (p, stamp)).collect();
+                for epoch_index in [false, true] {
+                    j.written_after_indexed(first, last, after, epoch_index, &mut out);
+                    assert_eq!(out, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn coarse_refresh_epoch_never_hides_a_newer_write() {

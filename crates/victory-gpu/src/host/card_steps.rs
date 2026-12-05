@@ -2148,13 +2148,76 @@ fn count_placed_wait(why: &'static str) {
     }
 }
 
+// Membership is consulted at every deferred copy/fill, often thousands of
+// times per list. A compact per-list bitset avoids hashing (list, step) on
+// each query. Keep the original set for unusually large list indices.
+type StepSet = std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>;
+enum SelectedSteps {
+    Hash(StepSet),
+    Indexed(ByCopy<Vec<u64>>),
+}
+impl Default for SelectedSteps {
+    fn default() -> Self { Self::Hash(StepSet::default()) }
+}
+pub(super) enum ListSelection<'a> {
+    Hash(&'a StepSet, usize),
+    Mask(&'a [u64]),
+}
+impl ListSelection<'_> {
+    pub(super) fn takes(&self, i: usize) -> bool {
+        match self {
+            Self::Hash(set, list) => set.contains(&(*list, i)),
+            Self::Mask(mask) => mask.get(i / 64).is_some_and(|w| w & (1u64 << (i % 64)) != 0),
+        }
+    }
+}
+impl SelectedSteps {
+    fn new(steps: impl Iterator<Item = (usize, usize)> + Clone, indexed: bool) -> Self {
+        // Limit the dense footprint to 128 KiB per list. This is merely a
+        // representation choice; an outlier uses the exact original set.
+        if !indexed || steps.clone().any(|(_, i)| i >= (1 << 20)) {
+            return Self::Hash(steps.collect());
+        }
+        let mut lists: ByCopy<Vec<u64>> = ByCopy::default();
+        for (list, i) in steps {
+            let words = lists.entry(list).or_default();
+            if words.len() <= i / 64 { words.resize(i / 64 + 1, 0); }
+            words[i / 64] |= 1u64 << (i % 64);
+        }
+        Self::Indexed(lists)
+    }
+    fn for_list(&self, list: usize) -> ListSelection<'_> {
+        match self {
+            Self::Hash(set) => ListSelection::Hash(set, list),
+            Self::Indexed(lists) => ListSelection::Mask(lists.get(&list).map_or(&[], Vec::as_slice)),
+        }
+    }
+}
+fn stage41_step_mask() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE41_STEP_MASK"))
+}
+#[cfg(test)]
+#[test]
+fn stage41_selected_step_mask_matches_hash() {
+    let chosen = [(1, 0), (1, 63), (1, 64), (1, 64), (1, 4097), (2, 8), (2, 129)];
+    let dense = SelectedSteps::new(chosen.into_iter(), true);
+    let hash = SelectedSteps::new(chosen.into_iter(), false);
+    for list in 0..4 {
+        for i in 0..4100 { assert_eq!(dense.for_list(list).takes(i), hash.for_list(list).takes(i)); }
+    }
+    let huge = SelectedSteps::new([(1, 1 << 20)].into_iter(), true);
+    assert!(matches!(&huge, SelectedSteps::Hash(_)));
+    assert!(huge.for_list(1).takes(1 << 20));
+}
+
 pub(super) struct Taken {
     aside: Mutex<Option<AsideRecording>>,
     // A scratch-only dependency island needs no extra GPU list.
     own: Option<Own>,
     scratch: HashMap<(usize, usize), (usize, usize)>,
     scratch_producers: std::collections::HashSet<(usize, usize)>,
-    steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    steps: SelectedSteps,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     /// The slots it fills, if they are written later ([`Host::card_steps`]).
     slots: Option<Slots>,
@@ -2259,7 +2322,11 @@ impl Taken {
 
     /// Whether step `i` of `list` is done by this.
     pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
-        self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
+        self.selection(list).takes(i)
+    }
+
+    pub(super) fn selection(&self, list: &HostList) -> ListSelection<'_> {
+        self.steps.for_list(std::ptr::from_ref(list) as usize)
     }
 
     fn copied(&self) -> impl Iterator<Item = Writer> {
@@ -2700,7 +2767,7 @@ impl Host {
             own: Some(own),
             scratch,
             scratch_producers,
-            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
+            steps: SelectedSteps::new(chosen.iter().map(|&(i, _)| steps[i]), stage41_step_mask()),
             copied,
             slots,
             placed_wait,

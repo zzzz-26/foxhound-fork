@@ -93,6 +93,17 @@ enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
+    // One queue node for a descriptor retirement batch, same fence and order.
+    Resources(Vec<ID3D12Resource>),
+}
+impl Retired {
+    fn count(&self) -> u64 {
+        match self { Self::Resources(resources) => resources.len() as u64, _ => 1 }
+    }
+}
+fn stage41_bulk_retire() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE41_BULK_RETIRE"))
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -447,6 +458,12 @@ pub(crate) fn keep_high(device: &ID3D12Device, object: &impl Interface) {
     }
 }
 
+/// Rare slow-path reporting, independent of the six-frame timeline.
+fn stage39_stall_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE39_STALL_LOG"))
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
 /// Counted by the place that asked ([`RESIDENT_BY`]): the calls ran at about
 /// three times 0.8.2's rate on one PC, and single waits reached 1.6 s under
@@ -478,6 +495,11 @@ fn resident_impl(device: &ID3D12Device, object: &impl Interface, upload: bool) -
         unsafe { device.MakeResident(&[Some(object)]) }
     };
     let us = started.elapsed().as_micros() as u64;
+    if us >= 50_000 && stage39_stall_log() {
+        tracing::warn!(frame = crate::frame::current(), elapsed_ms = us as f64 / 1000.0,
+            runtime_ms = now_ms(), file = caller.file(), line = caller.line(), upload,
+            success = made.is_ok(), "stage39 slow residency admission");
+    }
     crate::list::thin::waited(us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
@@ -747,6 +769,10 @@ pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
     }
     RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
     let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    if stage41_bulk_retire() && objects.len() > 1 {
+        retired.push_back((started, Retired::Resources(objects)));
+        return;
+    }
     retired.reserve(objects.len());
     for object in objects.drain(..) {
         retired.push_back((started, Retired::Resource(object)));
@@ -817,7 +843,7 @@ fn bury(finished: u64) {
             .spawn(move || {
                 for gone in receiver {
                     let _dropping = crate::timeline::span("retired objects dropped");
-                    let n = gone.len() as u64;
+                    let n = if stage41_bulk_retire() { gone.iter().map(|(_, object)| object.count()).sum::<u64>() } else { gone.len() as u64 };
                     #[cfg(feature = "diagnostics")]
                     bury_timed(gone);
                     #[cfg(not(feature = "diagnostics"))]
@@ -830,7 +856,7 @@ fn bury(finished: u64) {
     });
     static BOUNDED: OnceLock<bool> = OnceLock::new();
     let bounded = *BOUNDED.get_or_init(|| crate::switch::on("VICTORY_STAGE24B_BURY_BOUND"));
-    let n = done.len() as u64;
+    let n = if stage41_bulk_retire() { done.iter().map(|(_, object)| object.count()).sum::<u64>() } else { done.len() as u64 };
     // A count bound is not a byte budget. Limit backlog more tightly only
     // when commit is low; never change the existing retirement fence.
     let cap = if bounded && crate::residency::commit_close() { 40_000 } else { BURY_MOST };
@@ -886,7 +912,17 @@ fn bury_timed(gone: Vec<(u64, Retired)>) {
     static SEEN: [[[AtomicU64; 2]; 5]; 2] =
         [const { [const { [const { AtomicU64::new(0) }; 2] }; 5] }; 2];
     static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static BULK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     for (_, object) in gone {
+        if matches!(&object, Retired::Resources(_)) {
+            let n = object.count();
+            let began = std::time::Instant::now();
+            drop(object);
+            BULK[0].fetch_add(1, Ordering::Relaxed);
+            BULK[1].fetch_add(n, Ordering::Relaxed);
+            BULK[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            continue;
+        }
         let kind = usize::from(matches!(object, Retired::Any(_)));
         let began = std::time::Instant::now();
         drop(object);
@@ -914,6 +950,9 @@ fn bury_timed(gone: Vec<(u64, Retired)>) {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let [batches, references, ns] = BULK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        if batches != 0 { tracing::info!(batches, references, drop_ms = ns as f64 / 1e6,
+            "stage41 bulk retired references (last 5 s; not in individual histogram)"); }
         tracing::info!(
             "retired objects dropped in the last 5 s, by how long each took (under 1 us, 10 us, 100 us, 1 ms, more): slots' references {}; others {}; {} waiting now, {} at most",
             line(0),
@@ -13518,6 +13557,11 @@ impl DenseFront {
     }
 }
 
+fn stage41_dense_diag() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE41_DENSE_DIAG"))
+}
+
 fn dense_refresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_DENSE"))
@@ -13908,8 +13952,9 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
-        // Keep diagnostics' detailed Touch-based gap measurements available.
-        let spans: Vec<_> = if dense_refresh() && !cfg!(feature = "diagnostics") {
+        // Diagnostics can select the same dense planner as the release build;
+        // the older Touch path retains the detailed gap census.
+        let spans: Vec<_> = if dense_refresh() && (!cfg!(feature = "diagnostics") || stage41_dense_diag()) {
             let mut plan = DenseFront::new(self.spans.len());
             let mut requests = 0u64;
             for (n, list) in runs.iter().enumerate() {
@@ -15252,6 +15297,10 @@ impl Meter {
                      dynamic slots spared"
                 );
             }
+            let [filtered, retries, sparse, pages_skipped] = crate::shadow::STAGE41_REFRESH.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+            if filtered + retries + sparse != 0 {
+                tracing::info!(filtered, retries, sparse, pages_skipped, "stage41 sparse refresh (reporting window)");
+            }
             let paths = crate::shadow::REFRESH_PATHS.each_ref().map(|p| p.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames));
             if paths.iter().any(|p| p[0] > 0.0) {
                 let mb = |b: f64| b / (1 << 20) as f64;
@@ -15931,7 +15980,10 @@ impl Meter {
                         let (commit, limit, _, private) = commit_now();
                         let arena = CARD_WORK.try_lock().ok().and_then(|work| work.as_ref()
                             .map(|work| (work.taken, work.jobs_taken, work.out)));
-                        let quarantine = RETIRED.try_lock().ok().map(|retired| retired.len());
+                        let quarantine = RETIRED.try_lock().ok().map(|retired| {
+                            if stage41_bulk_retire() { retired.iter().map(|(_, object)| object.count()).sum::<u64>() }
+                            else { retired.len() as u64 }
+                        });
                         let idle_upload_bytes = LIST_UPLOAD_POOL.try_lock().ok().map(|p| p.1);
                         let idle_batch_buffers = BATCH_SPARES.try_lock().ok().map(|p| p.len());
                         let idle_preludes = PRELUDES.try_lock().ok().map(|p| p.len());

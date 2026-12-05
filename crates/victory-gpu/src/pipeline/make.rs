@@ -920,6 +920,18 @@ impl Queue {
         false
     }
 
+    // One of the existing screen workers can also serve requested compute
+    // jobs. Never consume speculative work here: keep capacity available for
+    // a gameplay dispatch even while all general workers are compiling.
+    fn pop_compute_lane(&mut self) -> Option<Arc<Pending>> {
+        let p = self.screen.pop_front().or_else(|| {
+            let at = self.requested.iter().position(|p| p.graphics.is_none())?;
+            self.requested.remove(at)
+        })?;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        Some(p)
+    }
+
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
@@ -971,10 +983,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next(screens_only: bool, compute_lane: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let job = if compute_lane { queue.pop_compute_lane() } else { queue.pop(screens_only, slow_limit()) };
+        if let Some(p) = job {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1008,10 +1021,19 @@ fn workers() -> bool {
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
         );
-        tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let reserve = crate::switch::on("VICTORY_STAGE40_COMPUTE_LANE");
+        let priority_boost = crate::switch::on("VICTORY_STAGE40_PIPELINE_PRIORITY");
+        // Prefer sharing the second screen lane; otherwise reserve one of
+        // at least two general workers. Never add threads or eliminate the
+        // last general worker or the last dedicated screen worker.
+        let lane = if reserve && screens >= 2 { Some(workers + screens - 1) }
+            else if reserve && screens == 0 && workers >= 2 { Some(workers - 1) }
+            else { None };
+        tracing::info!(workers, screens, compute_lane = ?lane, priority_boost, "pipeline workers");
         for i in 0..workers + screens {
             let screens_only = i >= workers;
+            let compute_lane = lane == Some(i);
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .spawn(move || {
@@ -1019,14 +1041,29 @@ fn workers() -> bool {
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
                     let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    use windows::Win32::System::Threading::*;
+                    let mut priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                     // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
+                    unsafe { let _ = SetThreadPriority(GetCurrentThread(), priority); }
                     loop {
-                        let p = next(screens_only);
+                        let p = next(screens_only, compute_lane);
+                        if priority_boost && lowest {
+                            let wanted = if p.used.load(Ordering::Relaxed) || p.scene_input || compute_lane {
+                                THREAD_PRIORITY_BELOW_NORMAL
+                            } else { THREAD_PRIORITY_LOWEST };
+                            if wanted != priority {
+                                // SAFETY: changes only the priority of our own worker.
+                                unsafe { let _ = SetThreadPriority(GetCurrentThread(), wanted); }
+                                priority = wanted;
+                            }
+                        }
+                        if compute_lane && !p.screen {
+                            static CLAIMED: AtomicU64 = AtomicU64::new(0);
+                            let n = CLAIMED.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n.is_power_of_two() {
+                                tracing::info!(jobs = n, "stage40 requested compute lane claims (cumulative)");
+                            }
+                        }
                         p.make();
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1200,6 +1237,25 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn stage40_reserved_lane_preserves_screen_priority_and_never_takes_early_work() {
+        let early = Arc::new(Pending::new(Vec::new(), None));
+        let promoted = Arc::new(Pending::new(Vec::new(), None));
+        let screen = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&promoted, EARLY, true), Some(true));
+        assert!(queue.pop_compute_lane().is_none());
+        assert_eq!(queue.push_as(&promoted, REQUESTED, true), Some(false));
+        screen.queue_state.store(REQUESTED, Ordering::Relaxed);
+        queue.screen.push_back(screen.clone());
+        assert!(Arc::ptr_eq(&queue.pop_compute_lane().unwrap(), &screen));
+        assert!(Arc::ptr_eq(&queue.pop_compute_lane().unwrap(), &promoted));
+        assert!(queue.pop_compute_lane().is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
         assert!(queue.pop(false, 1).is_none());
     }
 

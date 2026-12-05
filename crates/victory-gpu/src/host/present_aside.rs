@@ -123,11 +123,14 @@ fn presenter(jobs: std::sync::mpsc::Receiver<Job>) {
 /// The Present call with frame generation's timing and closing markers.
 pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenting: Option<crate::streamline::Presenting>) {
     let called = crate::streamline::present_called(&presenting);
+    let stall_started = super::stage39_stall_log().then(super::now_ms);
+    let mut success;
     // SAFETY: our swap chain; its back buffer's copy is on the queue.
     #[cfg(feature = "diagnostics")]
     let mut completed;
     unsafe {
         let shown = swap_chain.Present(0, if *tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+        success = shown.0 == 0;
         #[cfg(feature = "diagnostics")]
         { completed = (shown.0 == 0).then(crate::timeline::ticks); }
         crate::streamline::present_answered(shown.is_ok());
@@ -137,6 +140,7 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenti
             tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");
             *tearing = false;
             let retry = swap_chain.Present(0, DXGI_PRESENT(0));
+            success = retry.0 == 0;
             #[cfg(feature = "diagnostics")]
             { completed = (retry.0 == 0).then(crate::timeline::ticks); }
             crate::streamline::present_answered(retry.is_ok());
@@ -152,6 +156,24 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenti
                     crate::frame::current()
                 );
             });
+        }
+    }
+    if let Some(started) = stall_started {
+        use std::sync::atomic::AtomicU64;
+        static LAST_OK: AtomicU64 = AtomicU64::new(0);
+        let now = super::now_ms();
+        let call_ms = now.saturating_sub(started);
+        if success {
+            // The zero sentinel distinguishes the first successful call.
+            let previous = LAST_OK.swap(now.saturating_add(1), Ordering::Relaxed);
+            let gap_ms = if previous == 0 { 0 } else { now.saturating_sub(previous - 1) };
+            if gap_ms >= 250 || call_ms >= 100 {
+                tracing::warn!(frame = crate::frame::current(), runtime_ms = now,
+                    gap_ms, call_ms, "stage39 long host Present interval");
+            }
+        } else if call_ms >= 100 {
+            tracing::warn!(frame = crate::frame::current(), runtime_ms = now,
+                call_ms, "stage39 slow non-S_OK Present");
         }
     }
     crate::streamline::present_returned(called);

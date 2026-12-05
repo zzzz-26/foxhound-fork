@@ -36,9 +36,10 @@ impl HostList {
             }
         }
         let Deferred { copies: steps, private_uploads, .. } = &mut *deferred;
+        let selection = taken.map(|t| t.selection(self));
         for (i, step) in steps.iter().enumerate() {
             if let &Step::Copy(dst, src, len) = step {
-                if taken.is_some_and(|t| t.takes(self, i)) {
+                if selection.as_ref().is_some_and(|t| t.takes(i)) {
                     batch.flush_copy();
                     continue;
                 }
@@ -57,7 +58,7 @@ impl HostList {
                 continue;
             }
             batch.flush_copy();
-            if matches!(step, Step::Fill(..)) && taken.is_some_and(|t| t.takes(self, i)) {
+            if matches!(step, Step::Fill(..)) && selection.as_ref().is_some_and(|t| t.takes(i)) {
                 if let Step::Fill(constant_fill::Destination::Private(_), _, len) = step {
                     materialized.gpu(i, *len, private_uploads);
                 }

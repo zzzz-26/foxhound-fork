@@ -2827,15 +2827,16 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
 
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
 /// harmlessly when the range is the whole placeholder).
-fn split(base: usize, len: usize) {
-    // SAFETY: acts only on a placeholder.
+fn split(base: usize, len: usize) -> bool {
+    // SAFETY: acts only on a placeholder. A successful split establishes
+    // that the requested subrange is now a placeholder of its own.
     counted(Call::Split, || unsafe {
         VirtualFree(
             base as *mut c_void,
             len,
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
         )
-    });
+    }) != 0
 }
 
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
@@ -3324,8 +3325,19 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     }
     let own = physical.holes.remove(&base) == Some(len);
     if !own {
-        split(base, len);
-        if !one_placeholder_there(base, len) {
+        let split_ok = split(base, len);
+        // Windows already proved this subrange was split. Query only when
+        // split failed (e.g. an already exact placeholder), or in control.
+        // All calls and the proof are within PHYSICAL and the mapping gate.
+        static PROOF: LazyLock<bool> = LazyLock::new(||
+            std::env::var_os("VICTORY_STAGE40_SPLIT_PROOF").is_some_and(|v| v == "1"));
+        if split_ok && *PROOF {
+            static SKIPPED: AtomicU64 = AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(queries_avoided = n, "stage40 lazy placeholder split proofs (cumulative)");
+            }
+        } else if !one_placeholder_there(base, len) {
             return map(physical, base, len, slice);
         }
     }
@@ -4053,6 +4065,23 @@ mod tests {
         assert_eq!(free.get(&f(1)), Some(&(3 * FRAMES)), "joined with both neighbours");
         assert_eq!(take_run(&mut free, 3 * FRAMES), Some(f(1)));
         assert_eq!(take_run(&mut free, FRAMES), Some(f(7)));
+    }
+
+    #[test]
+    fn stage40_successful_split_establishes_exact_placeholder() {
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE,
+            MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let middle = a as usize + PAGE;
+        assert!(split(middle, PAGE));
+        assert!(one_placeholder_there(middle, PAGE));
+        assert!(one_placeholder_there(a as usize, PAGE));
+        assert!(one_placeholder_there(a as usize + 2 * PAGE, PAGE));
+        // SAFETY: three placeholders produced by the split above.
+        unsafe {
+            assert_ne!(VirtualFree(a, 3 * PAGE, MEM_RELEASE | 1), 0);
+            assert_ne!(VirtualFree(a, 0, MEM_RELEASE), 0);
+        }
     }
 
     #[test]

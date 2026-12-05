@@ -54,6 +54,83 @@ impl Copied {
     }
 }
 
+fn stage41_sparse_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE41_SPARSE_REFRESH"))
+}
+// Successful filtered plans, proof retries, sparse plans, pages not visited.
+pub(crate) static STAGE41_REFRESH: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The page loop used by both the dense and sparse refresh paths. The latter
+/// is legal only when every requested byte has a previous copy; missing
+/// journal entries cannot require a first fill in that case.
+fn stale_runs(copied: &mut Copied, start: usize, end: usize, from: usize, to: usize,
+    now: u64, ranged: u64, written: &[(usize, u64)], sparse: bool)
+    -> (Vec<(usize, usize, Taken)>, Vec<(usize, u64)>) {
+    let base = start / PAGE;
+    let first = from / PAGE;
+    let last = (to - 1) / PAGE;
+    let mut runs: Vec<(usize, usize, Taken)> = Vec::new();
+    let mut again_at = Vec::new();
+    let mut visit = |page: usize, write: u64| {
+        let taken = copied.pages[page - base].max(ranged);
+        if taken != 0 && write <= taken { return; }
+        if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+            copied.mark_page(page - base, now);
+        }
+        let kind = if taken == 0 { Taken::Never } else { Taken::Pages };
+        if taken != 0 { again_at.push((page, taken)); }
+        let lo = (page * PAGE).max(from);
+        let hi = ((page + 1) * PAGE).min(to);
+        if let Some(tail) = runs.last_mut() && tail.1 == lo && tail.2 == kind {
+            tail.1 = hi;
+        } else {
+            runs.push((lo, hi, kind));
+        }
+    };
+    if sparse {
+        for &(page, write) in written {
+            if page >= first && page <= last { visit(page, write); }
+        }
+    } else {
+        let mut writes = written.iter().peekable();
+        for page in first..=last {
+            let write = match writes.peek() {
+                Some(&&(p, w)) if p == page => { writes.next(); w }
+                _ => 0,
+            };
+            visit(page, write);
+        }
+    }
+    (runs, again_at)
+}
+
+#[cfg(test)]
+#[test]
+fn stage41_sparse_refresh_matches_dense_for_partial_and_complete_ranges() {
+    let make = |pages: Vec<u64>| Copied { unfilled: pages.iter().filter(|&&v| v == 0).count(), pages,
+        ranged: [(0, 0, 0); 2], proof: None };
+    let start = 3 * PAGE + 17;
+    let end = 10 * PAGE - 23;
+    for (pages, ranged) in [(vec![4, 6, 5, 3, 5, 7, 2], 0), (vec![0, 6, 0, 3, 0, 7, 0], 5)] {
+        let written = [(3, 7), (4, 6), (6, 9), (7, 8), (9, 3)];
+        for (from, to) in [(start, end), (start + 13, end - 9), (4 * PAGE, 8 * PAGE)] {
+            let mut a = make(pages.clone());
+            let mut b = make(pages.clone());
+            let expected = stale_runs(&mut a, start, end, from, to, 12, ranged,
+                &written.iter().copied().filter(|&(p, _)| p >= from / PAGE && p < to.div_ceil(PAGE)).collect::<Vec<_>>(), false);
+            let actual = stale_runs(&mut b, start, end, from, to, 12, ranged, &written, true);
+            assert_eq!(actual, expected);
+            assert_eq!(a.pages, b.pages);
+            assert_eq!(a.unfilled, b.unfilled);
+        }
+    }
+    // A never-filled page without a range certificate must still be copied.
+    let mut a = make(vec![0; 7]);
+    assert_eq!(stale_runs(&mut a, start, end, start, end, 12, 0, &[], false).0,
+        vec![(start, end, Taken::Never)]);
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -6549,15 +6626,32 @@ impl Shadow {
         }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             let planned = WRITTEN.with_borrow_mut(|written| {
-                let asking = std::time::Instant::now();
-                let answer = crate::watch::writes_into(from, to, true, written);
-                WATCH_ASKED[0].fetch_add(1, Ordering::Relaxed);
-                WATCH_ASKED[1].fetch_add(asking.elapsed().as_micros() as u64, Ordering::Relaxed);
-                let now = answer?;
-                // (A range whose blocks rest after a write has no guard now.)
+                // Snapshot the existing exact-range certificate without holding
+                // the copied lock across a journal/guard query (lock order).
+                let after = if stage41_sparse_refresh() && crate::watch::light()
+                    && to.div_ceil(PAGE) - from / PAGE >= 32 {
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    Self::ranged_in(&copied.ranged, from, to)
+                } else { 0 };
+                let ask = |after, written: &mut Vec<(usize, u64)>| {
+                    let asking = std::time::Instant::now();
+                    let answer = crate::watch::writes_into_after(from, to, true, after, written);
+                    WATCH_ASKED[0].fetch_add(1, Ordering::Relaxed);
+                    WATCH_ASKED[1].fetch_add(asking.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    answer
+                };
+                let now = ask(after, written)?;
                 let guarded = self.watched.load(Ordering::Relaxed) == GUARDED || crate::watch::guarded(from, to);
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                Some(self.plan_stale(from, to, now, written))
+                if let Some(runs) = self.plan_stale(from, to, now, written, after) {
+                    if after != 0 { STAGE41_REFRESH[0].fetch_add(1, Ordering::Relaxed); }
+                    return Some(runs);
+                }
+                // A concurrent failed tile or changed range invalidated the
+                // certificate. Re-ask without filtering; no copy marks changed.
+                STAGE41_REFRESH[1].fetch_add(1, Ordering::Relaxed);
+                let now = ask(0, written)?;
+                self.plan_stale(from, to, now, written, 0)
             });
             if let Some(runs) = planned {
                 if copy_changed() {
@@ -6681,61 +6775,21 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this asking) and
     /// marks whole taken pages up to date. Runs are returned so `WRITTEN` and
     /// `PARTS` borrows are dropped before [`Self::take_all`].
-    fn plan_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> Vec<(usize, usize, Taken)> {
-        let taken_of = |again: bool| if again { Taken::Pages } else { Taken::Never };
+    fn plan_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], filtered_after: u64) -> Option<Vec<(usize, usize, Taken)>> {
         thread_local! {
             static PARTS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        copied.proof = None;
-        let mut writes = written.iter().peekable();
-        // Pages the range holds in part are never noted in `copied`, and
-        // were copied again at every refresh of the range, written or not:
-        // of the heap's buffer views alone two ends for each of 4,400
-        // copies, every frame. A range that was taken whole, and not written
-        // since, is as it was.
         let ranged = if crate::watch::light() { Self::ranged_in(&copied.ranged, from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let prev = copied.pages[page - base];
-            let taken = prev.max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    copied.mark_page(page - base, now);
-                }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
-                    again_at.push((page, taken));
-                }
-                if let Some((first, known)) = run
-                    && known != again
-                {
-                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), taken_of(known)));
-                    run = None;
-                }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), taken_of(known)));
-            }
-        }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), taken_of(known)));
+        if filtered_after != 0 && ranged < filtered_after { return None; }
+        copied.proof = None;
+        let pages = to.div_ceil(PAGE) - from / PAGE;
+        let sparse = stage41_sparse_refresh() && (ranged != 0 || copied.unfilled == 0) && written.len() < pages;
+        let (runs, again_at) = stale_runs(&mut copied, self.start as usize, (self.start + self.len) as usize,
+            from, to, now, ranged, written, sparse);
+        if sparse {
+            STAGE41_REFRESH[2].fetch_add(1, Ordering::Relaxed);
+            STAGE41_REFRESH[3].fetch_add((pages - written.len()) as u64, Ordering::Relaxed);
         }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -6750,7 +6804,7 @@ impl Shadow {
         // compared by dwords (fix/kept-first-answer).
         let kept_at = if self.words_kept.load(Ordering::Relaxed) { self.kept_at.load(Ordering::Relaxed) } else { 0 };
         let before: Vec<usize> = again_at.iter().filter(|&&(_, taken)| taken <= kept_at).map(|&(page, _)| page).collect();
-        if again_at.is_empty() {
+        Some(if again_at.is_empty() {
             runs
         } else {
             let runs = PARTS.with_borrow_mut(|parts| {
@@ -6758,7 +6812,7 @@ impl Shadow {
                 by_parts(runs, &again_at, parts)
             });
             if before.is_empty() { runs } else { compared_before(runs, &before) }
-        }
+        })
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if

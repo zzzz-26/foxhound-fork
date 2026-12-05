@@ -19,6 +19,7 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -65,6 +66,7 @@ pub(crate) struct Ticket {
     at: usize,
     end: usize,
     valid: AtomicBool,
+    index_key: Option<TicketKey>,
     /// Held while a copy of it lands ([`land`]); an invalidation waits for
     /// it, so that nothing lands in memory after it was found changed.
     busy: Mutex<()>,
@@ -79,15 +81,103 @@ fn latest_only() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_READBACK_LATEST").is_none_or(|v| v != "0"))
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+// Length classes provide an exact lower bound on the start of any
+// interval which can overlap a mapping change. A one-page remap no longer
+// upgrades every outstanding Weak (twice, on unmap and map). Large tickets
+// stay in their own classes; no page-by-page index or unbounded duplication.
+// The owner index also makes resource destruction proportional to that owner.
+type TicketKey = (u32, usize, u64); // ceil(log2(length)), start, unique id
+fn ticket_class(len: usize) -> u32 { usize::BITS - len.saturating_sub(1).leading_zeros() }
+fn class_limit(class: u32) -> usize { 1usize.checked_shl(class).unwrap_or(usize::MAX) }
+
+#[derive(Clone, Copy)]
+enum Invalidation { Owner(usize), TextureAt(usize), Range(usize, usize) }
+impl Invalidation {
+    fn matches(self, t: &Ticket) -> bool {
+        match self {
+            Self::Owner(owner) => t.owner == owner,
+            Self::TextureAt(at) => t.tiled && t.at == at,
+            Self::Range(at, end) => at < t.end && t.at < end,
+        }
+    }
+}
+struct TicketIndex {
+    sizes: BTreeMap<u32, BTreeMap<(usize, u64), Weak<Ticket>>>,
+    owners: BTreeMap<usize, BTreeSet<TicketKey>>,
+}
+impl TicketIndex {
+    const fn new() -> Self { Self { sizes: BTreeMap::new(), owners: BTreeMap::new() } }
+    fn insert(&mut self, key: TicketKey, owner: usize, weak: Weak<Ticket>) {
+        self.sizes.entry(key.0).or_default().insert((key.1, key.2), weak);
+        self.owners.entry(owner).or_default().insert(key);
+    }
+    fn remove(&mut self, key: TicketKey, owner: usize) {
+        if let Some(group) = self.sizes.get_mut(&key.0) {
+            group.remove(&(key.1, key.2));
+            if group.is_empty() { self.sizes.remove(&key.0); }
+        }
+        if let Some(group) = self.owners.get_mut(&owner) {
+            group.remove(&key);
+            if group.is_empty() { self.owners.remove(&owner); }
+        }
+    }
+    fn get(&self, key: TicketKey) -> Option<&Weak<Ticket>> {
+        self.sizes.get(&key.0)?.get(&(key.1, key.2))
+    }
+    fn candidates(&self, which: Invalidation, mut visit: impl FnMut(&Weak<Ticket>)) {
+        match which {
+            Invalidation::Owner(owner) => {
+                if let Some(keys) = self.owners.get(&owner) {
+                    for &key in keys { if let Some(weak) = self.get(key) { visit(weak); } }
+                }
+            }
+            Invalidation::TextureAt(at) => {
+                for group in self.sizes.values() {
+                    for (_, weak) in group.range((at, 0)..=(at, u64::MAX)) { visit(weak); }
+                }
+            }
+            Invalidation::Range(at, end) => {
+                // With zero length preserve the old strict overlap predicate:
+                // a ticket spanning the point can still be invalidated.
+                for (&class, group) in &self.sizes {
+                    let first = at.saturating_sub(class_limit(class).saturating_sub(1));
+                    if first < end {
+                        for (_, weak) in group.range((first, 0)..(end, 0)) { visit(weak); }
+                    }
+                }
+            }
+        }
+    }
+}
+struct Tickets { old: Vec<Weak<Ticket>>, index: TicketIndex }
+static TICKETS: Mutex<Tickets> = Mutex::new(Tickets { old: Vec::new(), index: TicketIndex::new() });
+// A final Arc can be dropped by an invalidator while TICKETS is locked.
+// Never take that mutex in Drop. Queue removals separately and drain on
+// the next registry operation; lock order is TICKETS -> RETIRED only.
+static RETIRED: Mutex<Vec<(TicketKey, usize)>> = Mutex::new(Vec::new());
+static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static LINEAR: AtomicUsize = AtomicUsize::new(0);
-
+fn stage40_ticket_index() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE40_TICKET_INDEX"))
+}
+fn reap(index: &mut TicketIndex) {
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, owner) in retired.drain(..) { index.remove(key, owner); }
+}
 fn track(owner: usize, at: usize, end: usize, tiled: bool) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, tiled, at, end, valid: AtomicBool::new(true), busy: Mutex::new(()) });
+    let index_key = stage40_ticket_index().then(|| (ticket_class(end.saturating_sub(at)), at,
+        NEXT_TICKET.fetch_add(1, Ordering::Relaxed)));
+    let ticket = Arc::new(Ticket { owner, tiled, at, end, valid: AtomicBool::new(true), busy: Mutex::new(()), index_key });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    tickets.retain(|weak| weak.strong_count() != 0);
-    tickets.push(Arc::downgrade(&ticket));
+    if let Some(key) = index_key {
+        reap(&mut tickets.index);
+        tickets.index.insert(key, owner, Arc::downgrade(&ticket));
+    } else {
+        tickets.old.retain(|weak| weak.strong_count() != 0);
+        tickets.old.push(Arc::downgrade(&ticket));
+    }
     LIVE.fetch_add(1, Ordering::Release);
     if !tiled { LINEAR.fetch_add(1, Ordering::Release); }
     ticket
@@ -95,6 +185,9 @@ fn track(owner: usize, at: usize, end: usize, tiled: bool) -> Arc<Ticket> {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
+        if let Some(key) = self.index_key {
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((key, self.owner));
+        }
         if !self.tiled { LINEAR.fetch_sub(1, Ordering::Release); }
         LIVE.fetch_sub(1, Ordering::Release);
     }
@@ -130,39 +223,94 @@ impl Ticket {
     }
 }
 
-fn invalidate(matches: impl Fn(&Ticket) -> bool) {
-    if !tracking() {
-        return;
-    }
+fn invalidate(which: Invalidation) {
+    if !tracking() { return; }
     let mut hit = Vec::new();
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
-        let Some(ticket) = weak.upgrade() else { return false };
-        if matches(&ticket) {
-            ticket.valid.store(false, Ordering::Release);
-            hit.push(ticket);
+    let mut examined = 0u64;
+    {
+        let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut visit = |weak: &Weak<Ticket>| {
+            examined += 1;
+            let Some(ticket) = weak.upgrade() else { return false; };
+            if which.matches(&ticket) {
+                // Do not skip already invalid tickets: the first invalidator
+                // might still be waiting for their in-progress publication.
+                ticket.valid.store(false, Ordering::Release);
+                hit.push(ticket);
+            }
+            true
+        };
+        if stage40_ticket_index() {
+            reap(&mut tickets.index);
+            tickets.index.candidates(which, |weak| { visit(weak); });
+        } else {
+            tickets.old.retain(|weak| visit(weak));
         }
-        true
-    });
-    // A copy of one of them landing now finishes before this returns: what
-    // changes that memory next does not have it written over afterwards.
-    for ticket in hit {
-        drop(ticket.busy.lock().unwrap_or_else(|e| e.into_inner()));
     }
+    if stage40_ticket_index() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        static SCANNED: AtomicU64 = AtomicU64::new(0);
+        static HIT: AtomicU64 = AtomicU64::new(0);
+        SCANNED.fetch_add(examined, Ordering::Relaxed);
+        HIT.fetch_add(hit.len() as u64, Ordering::Relaxed);
+        let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if calls.is_power_of_two() {
+            tracing::info!(calls, candidates = SCANNED.load(Ordering::Relaxed),
+                hits = HIT.load(Ordering::Relaxed), live = LIVE.load(Ordering::Relaxed),
+                "stage40 indexed publication invalidations (cumulative)");
+        }
+    }
+    // Never hold the registry while waiting for a publication. Preserve
+    // both the old invalidation and the old busy-lock lifetime guarantee.
+    for ticket in hit { drop(ticket.busy.lock().unwrap_or_else(|e| e.into_inner())); }
 }
 
-pub(crate) fn released(owner: usize) {
-    invalidate(|ticket| ticket.owner == owner);
-}
-
+pub(crate) fn released(owner: usize) { invalidate(Invalidation::Owner(owner)); }
 pub(crate) fn tracks_linear() -> bool { LINEAR.load(Ordering::Acquire) != 0 }
-
-pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.tiled && ticket.at == at);
+pub(crate) fn replaced(at: usize) { invalidate(Invalidation::TextureAt(at)); }
+pub(crate) fn remapped(at: usize, len: usize) {
+    invalidate(Invalidation::Range(at, at.saturating_add(len)));
 }
 
-pub(crate) fn remapped(at: usize, len: usize) {
-    let end = at.saturating_add(len);
-    invalidate(|ticket| at < ticket.end && ticket.at < end);
+#[test]
+fn stage40_ticket_index_matches_full_overlap_and_owner_scan() {
+    let base = 0x1234_0000usize;
+    let tickets = [track(11, base, base+1, false),
+        track(12, base+3, base+8193, true),
+        track(11, base-0x100000, base+16, false),
+        track(13, base+65536, base+65536+64, true),
+        track(12, base+3, base+4, false)];
+    let mut index = TicketIndex::new();
+    let mut keys = Vec::new();
+    for (id, t) in tickets.iter().enumerate() {
+        let key = (ticket_class(t.end-t.at), t.at, id as u64);
+        index.insert(key, t.owner, Arc::downgrade(t));
+        keys.push(key);
+    }
+    let addresses = [base-0x100001, base-1, base, base+1, base+3,
+        base+16, base+8193, base+65536, base+65536+64, usize::MAX];
+    let check = |index: &TicketIndex, which: Invalidation, live: &[Arc<Ticket>]| {
+        let mut found = Vec::new();
+        index.candidates(which, |w| {
+            if let Some(t) = w.upgrade().filter(|t| which.matches(t)) {
+                found.push(Arc::as_ptr(&t) as usize);
+            }
+        });
+        let mut expected: Vec<_> = live.iter().filter(|t| which.matches(t))
+            .map(|t| Arc::as_ptr(t) as usize).collect();
+        found.sort_unstable(); expected.sort_unstable();
+        assert_eq!(found, expected);
+    };
+    for at in addresses {
+        for len in [0usize, 1, 4, 16, 65536, usize::MAX] {
+            check(&index, Invalidation::Range(at, at.saturating_add(len)), &tickets);
+        }
+        check(&index, Invalidation::TextureAt(at), &tickets);
+    }
+    check(&index, Invalidation::Owner(11), &tickets);
+    index.remove(keys[0], tickets[0].owner);
+    check(&index, Invalidation::Owner(11), &tickets[1..]);
+    check(&index, Invalidation::Range(base, base+1), &tickets[1..]);
 }
 
 /// Called inside the mapping transition after a successful VirtualFree.
@@ -251,18 +399,37 @@ pub(crate) fn pool_bytes() -> u64 {
     POOL_BYTES.load(Ordering::Relaxed)
 }
 
-/// Lets go of every read-back buffer kept: the host's sweep calls it while the PC's memory is short,
-/// beside the spare scratch chunks. The next copies make their buffers anew, as before the pool.
+// Keep a small exact-size working set instead of dropping all completed
+// readbacks on every pressure sweep. The old path remains selectable.
+fn stage39_readback_warm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE39_READBACK_WARM"))
+}
+const WARM_BYTES: u64 = 8 << 20;
+static WARM_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+fn warm_limit(pressured: bool, critical: bool) -> u64 {
+    if critical { 0 } else if pressured { WARM_BYTES } else { u64::MAX }
+}
+
+/// Pressure maintenance: free oldest idle buffers down to the bounded
+/// warm working set, or all of them on critical commit. No in-flight
+/// resources are touched. Release COM references outside the pool lock.
 pub(crate) fn trim_pool() {
+    let limit = if stage39_readback_warm() {
+        warm_limit(true, crate::residency::critical_commit())
+    } else { 0 };
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.is_empty() {
-            return;
+        let mut bytes = POOL_BYTES.load(Ordering::Relaxed);
+        let mut count = 0;
+        while count < pool.len() && bytes > limit {
+            bytes = bytes.saturating_sub(pool[count].0);
+            count += 1;
         }
-        POOL_BYTES.store(0, Ordering::Relaxed);
-        std::mem::take(&mut *pool)
+        if count == 0 { return; }
+        POOL_BYTES.store(bytes, Ordering::Relaxed);
+        pool.drain(..count).collect::<Vec<_>>()
     };
-    // Released outside the lock.
     drop(gone);
 }
 
@@ -275,7 +442,16 @@ fn read_back_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resourc
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = pool.iter().position(|(s, _)| *s == size) {
             POOL_BYTES.fetch_sub(size, Ordering::Relaxed);
-            return Some(pool.swap_remove(i).1.0);
+            if stage39_readback_warm() { WARM_STATS[0].fetch_add(1, Ordering::Relaxed); }
+            return Some(if stage39_readback_warm() { pool.remove(i).1.0 } else { pool.swap_remove(i).1.0 });
+        }
+    }
+    if stage39_readback_warm() {
+        let misses = WARM_STATS[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if misses == 1 || misses.is_multiple_of(1024) {
+            tracing::info!(hits = WARM_STATS[0].load(Ordering::Relaxed), misses,
+                kept = WARM_STATS[2].load(Ordering::Relaxed), bytes = pool_bytes(),
+                "stage39 readback pool (cumulative)");
         }
     }
     host.read_back_buffer(size)
@@ -283,14 +459,17 @@ fn read_back_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resourc
 
 impl Drop for Back {
     fn drop(&mut self) {
-        // (Not kept while the PC's memory is short: `trim_pool` has just let the others go.)
-        if !read_back_pool() || crate::residency::pressured() {
-            return;
-        }
+        if !read_back_pool() { return; }
+        let warm = stage39_readback_warm();
+        let pressured = crate::residency::pressured();
+        let limit = if warm { warm_limit(pressured, crate::residency::critical_commit()) }
+            else if pressured { 0 } else { u64::MAX };
+        if limit == 0 { return; }
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < POOL_MOST {
+        if pool.len() < POOL_MOST && POOL_BYTES.load(Ordering::Relaxed).saturating_add(self.size) <= limit {
             pool.push((self.size, Kept(self.buffer.clone())));
             POOL_BYTES.fetch_add(self.size, Ordering::Relaxed);
+            if warm { WARM_STATS[2].fetch_add(1, Ordering::Relaxed); }
         }
     }
 }
@@ -357,6 +536,74 @@ fn overwrite_destination(at: usize, len: usize) -> bool {
         p = next;
     }
     true
+}
+
+// Stage 39: a bounded per-page metadata query, not a walk to the end of
+// the allocation. Never cache protection across remaps or VirtualProtect.
+// A nonresident/unknown page is NOT proof of absence: the caller falls back
+// to the original preservation read, with its existing soft-view semantics.
+fn stage39_readback_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE39_READBACK_PAGES"))
+}
+
+// PSAPI_WORKING_SET_EX_BLOCK: Valid at bit 0, Win32Protection at bits
+// 4..15 (11 bits), Bad at bit 31. Only trust protection when Valid is set.
+// Do not admit PAGE_GUARD, NOACCESS, read-only or unknown protection.
+fn writable_working_set_page(flags: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, PAGE_WRITECOPY,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOCACHE, PAGE_WRITECOMBINE};
+    let protect = ((flags >> 4) & 0x7ff) as u32;
+    flags & 1 != 0 && flags & (1usize << 31) == 0
+        && matches!(protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE),
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+}
+
+fn overwrite_destination_pages(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const PAGE: usize = 4096;
+    // Bound the work done under the mapping gate. Large textures and soft
+    // views retain the preservation path rather than walking many pages.
+    const MAX_PAGES: usize = 512;
+    let Some(end) = at.checked_add(len) else { return false; };
+    if at == 0 || len == 0 { return false; }
+    let last_byte = end - 1;
+    let (first, last) = (at / PAGE, last_byte / PAGE);
+    let pages = last - first + 1;
+    if pages > MAX_PAGES || !crate::watch::soft_runs(at, len).is_empty() { return false; }
+    // Same bounded query used by texture::readable, but require writable
+    // protection, not just residency. Called under the ticket and mapping
+    // locks; the final publication still uses the fault-contained copy.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    for start in (0..pages).step_by(info.len()) {
+        let n = (pages - start).min(info.len());
+        for (i, entry) in info[..n].iter_mut().enumerate() {
+            entry.VirtualAddress = ((first + start + i) * PAGE) as *mut _;
+            entry.VirtualAttributes.Flags = 0;
+        }
+        // SAFETY: n initialized entries, a bounded buffer, our own process.
+        let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(),
+            (n * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32) } != 0;
+        if !ok || info[..n].iter().any(|entry| !writable_working_set_page(unsafe { entry.VirtualAttributes.Flags })) {
+            return false;
+        }
+    }
+    true
+}
+
+static STAGE39_PAGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+fn overwrite_destination_fast(at: usize, len: usize) -> bool {
+    if !stage39_readback_pages() { return overwrite_destination(at, len); }
+    let proven = overwrite_destination_pages(at, len);
+    STAGE39_PAGES[if proven { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    let n = STAGE39_PAGES[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1024) {
+        tracing::info!(attempts = n, proven = STAGE39_PAGES[1].load(Ordering::Relaxed),
+            preservation_fallbacks = STAGE39_PAGES[2].load(Ordering::Relaxed),
+            "stage39 bounded readback page proof (cumulative)");
+    }
+    proven
 }
 
 fn overwrite_log(size: usize, full: bool, linear: bool) {
@@ -540,7 +787,7 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
         (false, false, crate::host::time_readback(0, || crate::host::read_into(at as *const u8, tiled)))
     } else {
         crate::host::time_readback(0, || {
-            let full = overwrite_destination(at, size);
+            let full = overwrite_destination_fast(at, size);
             let linear = full && back.overwrite == Overwrite::Linear && stage38_linear_publish();
             if !linear { tiled.resize(size, 0); }
             let ready = full || crate::host::read_into(at as *const u8, tiled);
@@ -623,6 +870,61 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage39_working_set_requires_valid_writable_non_guarded_pages() {
+        use windows_sys::Win32::System::Memory::*;
+        let flags = |protection: u32| 1 | ((protection as usize) << 4);
+        assert!(writable_working_set_page(flags(PAGE_READWRITE)));
+        assert!(writable_working_set_page(flags(PAGE_READWRITE | PAGE_WRITECOMBINE)));
+        assert!(writable_working_set_page(flags(PAGE_WRITECOPY)));
+        assert!(!writable_working_set_page(flags(PAGE_READONLY)));
+        assert!(!writable_working_set_page(flags(PAGE_READWRITE | PAGE_GUARD)));
+        assert!(!writable_working_set_page(flags(PAGE_NOACCESS)));
+        assert!(!writable_working_set_page(flags(PAGE_READWRITE) & !1));
+        assert!(!writable_working_set_page(flags(PAGE_READWRITE) | (1usize << 31)));
+        assert!(!overwrite_destination_pages(0, 4096));
+        assert!(!overwrite_destination_pages(usize::MAX, 2));
+        assert!(!overwrite_destination_pages(4096, 0));
+        assert!(!overwrite_destination_pages(4096, (512 + 1) * 4096));
+    }
+
+    #[test]
+    fn stage39_working_set_rejects_decommitted_and_protected_pages() {
+        use windows_sys::Win32::System::Memory::*;
+        // SAFETY: the allocation belongs exclusively to this test. Touch
+        // both pages so the working-set query has a valid resident case.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            p.cast::<u8>().write_volatile(0x37);
+            p.cast::<u8>().add(4096).write_volatile(0x38);
+            // VirtualLock prevents a pressure-induced false negative in the
+            // positive assertion. A failed lock still exercises rejections.
+            let locked = VirtualLock(p, 8192) != 0;
+            if locked {
+                assert!(overwrite_destination_pages(p as usize + 17, 8192 - 17));
+                assert_ne!(VirtualUnlock(p, 8192), 0);
+            }
+            let mut old = 0;
+            assert_ne!(VirtualProtect(p.byte_add(4096), 4096, PAGE_READONLY, &mut old), 0);
+            assert!(!overwrite_destination_pages(p as usize, 8192));
+            assert_ne!(VirtualProtect(p.byte_add(4096), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            assert!(!overwrite_destination_pages(p as usize, 8192));
+            assert_ne!(VirtualProtect(p.byte_add(4096), 4096, PAGE_READWRITE, &mut old), 0);
+            assert_ne!(VirtualFree(p.byte_add(4096), 4096, MEM_DECOMMIT), 0);
+            assert!(!overwrite_destination_pages(p as usize, 8192));
+            assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn stage39_readback_pool_limits_respect_commit_pressure() {
+        assert_eq!(warm_limit(true, false), 8 << 20);
+        assert_eq!(warm_limit(false, false), u64::MAX);
+        assert_eq!(warm_limit(true, true), 0);
+        assert_eq!(warm_limit(false, true), 0);
+    }
 
     #[test]
     fn stage38_overwrite_requires_complete_host_footprint_and_allocation() {
