@@ -142,6 +142,7 @@ pub(crate) struct Shadow {
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     root_flags: std::sync::OnceLock<i32>,
+    hash_pc_backing: std::sync::OnceLock<bool>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -5419,6 +5420,20 @@ impl Shadow {
         self.gpu
     }
 
+    /// Only positively identified CPU-visible L0 heaps use the alternate
+    /// compare geometry. Reserved or unknown heaps keep the original PSO.
+    pub(crate) fn hash_pc_backing(&self) -> bool {
+        *self.hash_pc_backing.get_or_init(|| {
+            use windows::Win32::Graphics::Direct3D12::*;
+            let mut props = D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: live immutable resource and a sized output structure.
+            let known = unsafe { self.buffer.GetHeapProperties(Some(&raw mut props), None) }.is_ok();
+            known && (props.Type == D3D12_HEAP_TYPE_UPLOAD ||
+                (props.Type == D3D12_HEAP_TYPE_CUSTOM && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 &&
+                (props.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK || props.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)))
+        })
+    }
+
     /// Native buffer base, not the biased start of title bytes in a placed
     /// buffer. All Shadow constructors retain the immutable GPU address.
     pub(crate) fn root_resource_gpu(&self) -> u64 {
@@ -5540,6 +5555,7 @@ impl Shadow {
             landing: Default::default(),
             width: Default::default(),
             root_flags: Default::default(),
+            hash_pc_backing: Default::default(),
             buffer,
             data,
             gpu,

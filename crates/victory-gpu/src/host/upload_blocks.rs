@@ -22,14 +22,14 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 
 // The cap charges all heaps, not just the four active bump cursors. A
 // D3D12 private-data interface releases the charge when the heap dies.
-struct Charge(u64, &'static AtomicU64);
+pub(crate) struct Charge(u64, &'static AtomicU64);
 impl Charge {
     fn take(bytes: u64, limit: u64) -> Option<Self> {
         let charge = Self::take_from(&LIVE, bytes, limit)?;
         PEAK.fetch_max(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
         Some(charge)
     }
-    fn take_from(live: &'static AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
+    pub(crate) fn take_from(live: &'static AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
         live.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |old| {
             old.checked_add(bytes).filter(|&n| n <= limit)
         }).ok()?;
@@ -74,7 +74,7 @@ unsafe extern "system" fn charge_release(this: *mut c_void) -> u32 {
         left
     }
 }
-fn attach_charge(heap: &ID3D12Heap, charge: Charge) -> windows::core::Result<()> {
+pub(crate) fn attach_charge(heap: &ID3D12Heap, charge: Charge) -> windows::core::Result<()> {
     let raw = Box::into_raw(Box::new(HeapCharge { methods: &METHODS.0, references: AtomicU32::new(1), _charge: charge }));
     // SAFETY: a valid IUnknown; on success the heap keeps its reference.
     // On failure our reference releases the charge, and the heap is dropped.
@@ -129,15 +129,17 @@ fn class(size: u64, writeback: bool) -> Option<(usize, u64)> {
     Some((usize::from(writeback) * 2 + usize::from(large), if large { LARGE_BLOCK } else { SMALL_BLOCK }))
 }
 
-pub(super) fn alloc(host: &Host, size: u64, writeback: bool) -> Option<(ID3D12Resource, *mut u8)> {
-    if !enabled() { return None; }
-    #[cfg(feature = "diagnostics")]
-    if crate::replay::record::on() { return None; }
-    let (class, capacity) = class(size, writeback)?;
-    let now = coarse_ms();
-    let existing = ACTIVE[class].lock().unwrap_or_else(|e| e.into_inner())
-        .as_mut().and_then(|block| block.take(size, now));
-    let reused = existing.is_some();
+/// A speculative heap uses the same lifetime-accounted cap as demand heaps.
+fn warm_allowed() -> bool {
+    !crate::residency::pressured() && !crate::residency::critical_commit()
+        && !crate::residency::physical_stock_paused() && !crate::residency::physical_critical()
+}
+fn make_block(device: &ID3D12Device, capacity: u64, writeback: bool, speculative: bool) -> Option<Block> {
+    if crate::residency::critical_commit() || crate::residency::physical_critical()
+        || (capacity == LARGE_BLOCK && crate::residency::pressured())
+        || (speculative && !warm_allowed()) { return None; }
+    let limit = if crate::residency::pressured() { PRESSURED_LIMIT } else { NORMAL_LIMIT };
+    let charge = Charge::take(capacity, limit)?;
     let props = if writeback {
         D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -148,32 +150,95 @@ pub(super) fn alloc(host: &Host, size: u64, writeback: bool) -> Option<(ID3D12Re
     } else {
         D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }
     };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: capacity, Properties: props, Alignment: ALIGN,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: ordinary CPU-visible buffer heap; admission completes before publication.
+    unsafe { device.CreateHeap(&desc, &mut heap) }.ok()?;
+    let heap = heap?;
+    resident_upload(device, &heap).ok()?;
+    attach_charge(&heap, charge).ok()?;
+    COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    COUNTS[4].fetch_add(capacity, Ordering::Relaxed);
+    Some(Block { heap, cursor: 0, capacity, used_ms: coarse_ms() })
+}
+
+fn stage43_warm_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE43_UPLOAD_PREWARM"))
+}
+struct Warm { pending: bool, ready: Option<Block>, retry_after: u64 }
+static WARM: [Mutex<Warm>; 4] = [const { Mutex::new(Warm { pending: false, ready: None, retry_after: 0 }) }; 4];
+// requested, made, consumed, expired/refused. Same shared heap budget.
+static WARM_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+struct WarmJob { device: ID3D12Device, class: usize, capacity: u64, writeback: bool }
+// SAFETY: the D3D12 device is free-threaded; this owns a COM reference.
+unsafe impl Send for WarmJob {}
+fn warm_worker() -> Option<&'static std::sync::mpsc::SyncSender<WarmJob>> {
+    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<WarmJob>>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WarmJob>(4);
+        std::thread::Builder::new().name("victory-upload-warm".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let block = make_block(&job.device, job.capacity, job.writeback, true);
+                let keep = block.is_some() && warm_allowed();
+                let mut warm = WARM[job.class].lock().unwrap_or_else(|e| e.into_inner());
+                warm.pending = false;
+                if keep && warm.ready.is_none() {
+                    warm.ready = block;
+                    WARM_STATS[1].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    warm.retry_after = coarse_ms().saturating_add(250);
+                    drop(warm);
+                    drop(block);
+                    WARM_STATS[3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }).ok()?;
+        Some(tx)
+    }).as_ref()
+}
+fn should_warm(cursor: u64, capacity: u64) -> bool { cursor >= capacity / 2 && cursor < capacity }
+fn request_warm(host: &Host, class: usize, capacity: u64, writeback: bool) {
+    let needed = ACTIVE[class].lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .is_some_and(|b| should_warm(b.cursor, b.capacity));
+    if !needed { return; }
+    let mut warm = WARM[class].lock().unwrap_or_else(|e| e.into_inner());
+    if warm.pending || warm.ready.is_some() || coarse_ms() < warm.retry_after { return; }
+    if !warm_allowed() { warm.retry_after = coarse_ms().saturating_add(250); return; }
+    let Some(tx) = warm_worker() else { return; };
+    warm.pending = true;
+    let job = WarmJob { device: host.device.clone(), class, capacity, writeback };
+    if tx.try_send(job).is_ok() { WARM_STATS[0].fetch_add(1, Ordering::Relaxed); }
+    else { warm.pending = false; }
+}
+fn take_warm(class: usize) -> Option<Block> {
+    if !stage43_warm_on() { return None; }
+    let block = WARM[class].lock().unwrap_or_else(|e| e.into_inner()).ready.take()?;
+    if !warm_allowed() {
+        WARM_STATS[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    WARM_STATS[2].fetch_add(1, Ordering::Relaxed);
+    Some(block)
+}
+
+pub(super) fn alloc(host: &Host, size: u64, writeback: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    if !enabled() { return None; }
+    #[cfg(feature = "diagnostics")]
+    if crate::replay::record::on() { return None; }
+    let (class, capacity) = class(size, writeback)?;
+    let now = coarse_ms();
+    let existing = ACTIVE[class].lock().unwrap_or_else(|e| e.into_inner())
+        .as_mut().and_then(|block| block.take(size, now));
+    let reused = existing.is_some();
     let make = || -> Option<(ID3D12Resource, *mut u8)> {
         let (heap, offset) = if let Some(found) = existing {
             found
         } else {
-            // Do not expand a speculative heap during critical pressure.
-            // The original exact-sized committed path remains available.
-            if crate::residency::critical_commit() || crate::residency::physical_critical()
-                || (size > SMALL && crate::residency::pressured()) { return None; }
-            let limit = if crate::residency::pressured() { PRESSURED_LIMIT } else { NORMAL_LIMIT };
-            let charge = Charge::take(capacity, limit)?;
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: capacity,
-                Properties: props,
-                Alignment: ALIGN,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | not_resident(),
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: a normal CPU-visible buffer heap, made resident by the
-            // same helper as the old committed upload path, before use.
-            unsafe { host.device.CreateHeap(&desc, &mut heap) }.ok()?;
-            let heap = heap?;
-            resident_upload(&host.device, &heap).ok()?;
-            attach_charge(&heap, charge).ok()?;
-            COUNTS[0].fetch_add(1, Ordering::Relaxed);
-            COUNTS[4].fetch_add(capacity, Ordering::Relaxed);
-            let mut block = Block { heap, cursor: 0, capacity, used_ms: now };
+            let mut block = take_warm(class).or_else(|| make_block(&host.device, capacity, writeback, false))?;
             let reserved = block.take(size, now)?;
             // Another creator may have installed a block meanwhile. Both
             // reservations remain valid; do not hold a mutex over admission.
@@ -209,6 +274,7 @@ pub(super) fn alloc(host: &Host, size: u64, writeback: bool) -> Option<(ID3D12Re
     };
     let out = make();
     if out.is_none() { COUNTS[3].fetch_add(1, Ordering::Relaxed); }
+    else if stage43_warm_on() { request_warm(host, class, capacity, writeback); }
     out
 }
 
@@ -217,6 +283,17 @@ pub(super) fn trim() {
     let now = coarse_ms();
     let critical = crate::residency::critical_commit() || crate::residency::physical_critical();
     let pressure = crate::residency::pressured();
+    if stage43_warm_on() {
+        let trim_all = critical || pressure || crate::residency::physical_stock_paused();
+        for slot in &WARM {
+            let old = {
+                let mut warm = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if trim_all || warm.ready.as_ref().is_some_and(|b| now.saturating_sub(b.used_ms) >= 2_000) { warm.ready.take() } else { None }
+            };
+            if old.is_some() { WARM_STATS[3].fetch_add(1, Ordering::Relaxed); }
+            drop(old);
+        }
+    }
     for class in &ACTIVE {
         let old = {
             let mut block = class.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,6 +313,10 @@ pub(super) fn log() {
     tracing::info!(heaps, placed, reused, fallback, heap_bytes, placed_bytes,
         live_heap_bytes = LIVE.load(Ordering::Relaxed), peak_heap_bytes = PEAK.load(Ordering::Relaxed),
         "stage42 upload heap blocks (cumulative)");
+    if stage43_warm_on() {
+        let [requested, made, consumed, discarded] = WARM_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(requested, made, consumed, discarded, "stage43 upload prewarm (cumulative)");
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +353,16 @@ mod tests {
         assert_eq!(reserve(0, LARGE_BLOCK, MAX + 1), None);
         assert_ne!(class(65536, false), class(65536, true));
         assert_ne!(class(65536, false), class(MAX, false));
+    }
+
+    #[test]
+    fn stage43_prewarm_only_after_half_capacity() {
+        for capacity in [SMALL_BLOCK, LARGE_BLOCK] {
+            assert!(!should_warm(0, capacity));
+            assert!(!should_warm(capacity / 2 - 1, capacity));
+            assert!(should_warm(capacity / 2, capacity));
+            assert!(!should_warm(capacity, capacity));
+        }
     }
 
     fn adapter(host: &Host) {
@@ -452,4 +543,152 @@ mod tests {
         drop(lists);
         report("all_released",began,base);
     }
+    #[test]
+    #[ignore = "hardware bounded shared and local heap copy test"]
+    fn stage43_bounded_pool_gpu_copy() {
+        let host = host().expect("D3D12 host");
+        adapter(host);
+        assert!(crate::switch::on("VICTORY_BUFFER_POOL") && crate::switch::on("VICTORY_STAGE43_BOUNDED_POOL"));
+        let mut pairs = Vec::new();
+        for i in 0..16 {
+            let Some((shared, data)) = crate::pooled::alloc_pooled_shared(host,65536) else {
+                println!("STAGE43_INCONCLUSIVE,shared heap pressure or refusal,completed={i}"); return;
+            };
+            let Some(local) = crate::pooled::alloc_pooled_card(host,65536) else {
+                println!("STAGE43_INCONCLUSIVE,local heap pressure or refusal,completed={i}"); return;
+            };
+            assert!(!data.is_null());
+            let byte = i as u8 + 1;
+            unsafe { std::ptr::write_bytes(data,byte,256); }
+            pairs.push((shared,local,byte));
+        }
+        let bytes = pairs.len() as u64 * 256;
+        let back = host.read_back_buffer(bytes).expect("readback");
+        let (allocator,list) = host.make_prelude().expect("list");
+        // All resources start in COMMON (implicit copy promotion); the
+        // local buffer transitions explicitly before its second use.
+        unsafe {
+            allocator.Reset().unwrap();
+            list.Reset(&allocator,None).unwrap();
+            for (i,(src,local,_)) in pairs.iter().enumerate() {
+                list.CopyBufferRegion(local,0,src,0,256);
+                list.ResourceBarrier(&[transition(local,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&back,i as u64 * 256,local,0,256);
+            }
+            list.Close().unwrap();
+            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            wait_sent();
+            *submitted += 1;
+            host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            host.queue.Signal(&host.fence,*submitted).unwrap();
+            host.fence.SetEventOnCompletion(*submitted,host.event).unwrap();
+            assert_eq!(WaitForSingleObject(host.event,INFINITE),windows::Win32::Foundation::WAIT_OBJECT_0);
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0,Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }),Some(&mut ptr)).unwrap();
+            let out = std::slice::from_raw_parts(ptr.cast::<u8>(),bytes as usize);
+            for (i,(_,_,byte)) in pairs.iter().enumerate() { assert!(out[i*256..(i+1)*256].iter().all(|v| v == byte)); }
+            back.Unmap(0,Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+        println!("STAGE43_BOUNDED_COPY,verified_bytes={bytes}");
+    }
+
+    #[test]
+    #[ignore = "paced hardware allocation benchmark; compare prewarm off/on"]
+    fn stage43_prewarm_paced_allocations() {
+        let host = host().expect("D3D12 host");
+        adapter(host);
+        assert!(enabled(), "enable Stage 42 upload blocks");
+        let before = counts();
+        let warm_before = WARM_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let r_before = RESIDENT.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let mut samples = Vec::new();
+        let mut held = std::collections::VecDeque::new();
+        // Spread the small bursts apart, as in command preparation. Never
+        // wait for the warm worker to satisfy an allocation.
+        for i in 0..256 {
+            let size = if i % 16 < 12 { 256 << 10 } else { 4 << 20 };
+            let began = std::time::Instant::now();
+            let (b,_) = allocate(host,size,(i / 16) % 2 == 1);
+            samples.push(began.elapsed().as_secs_f64()*1e6);
+            held.push_back(b);
+            if held.len() > 8 { held.pop_front(); }
+            if i % 4 == 3 { std::thread::sleep(std::time::Duration::from_millis(2)); }
+        }
+        let total: f64 = samples.iter().sum();
+        samples.sort_by(f64::total_cmp);
+        let at = |p: usize| samples[(samples.len()-1)*p/100];
+        let after = counts();
+        let warm_after = WARM_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let r_after = RESIDENT.each_ref().map(|n| n.load(Ordering::Relaxed));
+        println!("STAGE43_PACED,p50_us={:.3},p95_us={:.3},p99_us={:.3},max_us={:.3},total_us={total:.3},heaps={},placed={},fallback={},warm_requested={},warm_made={},warm_consumed={},warm_discarded={},resident_calls={},resident_us={},live_heap_bytes={}",
+            at(50),at(95),at(99),at(100),after[0]-before[0],after[1]-before[1],after[3]-before[3],
+            warm_after[0]-warm_before[0],warm_after[1]-warm_before[1],warm_after[2]-warm_before[2],warm_after[3]-warm_before[3],
+            r_after[0]-r_before[0],r_after[1]-r_before[1],LIVE.load(Ordering::Relaxed));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "hardware driver repeated command-list lifecycle, no GPU submission"]
+    fn stage43_list_lifecycle() {
+        let host = host().expect("D3D12 host");
+        adapter(host);
+        let setting = |key: &str, default: usize, min: usize, max: usize| std::env::var(key).ok()
+            .and_then(|s| s.parse::<usize>().ok()).unwrap_or(default).clamp(min,max);
+        let n = setting("VICTORY_STAGE43_BENCH_LISTS",32,8,256);
+        let commands = setting("VICTORY_STAGE43_BENCH_COMMANDS",2048,128,4096);
+        let reuse = crate::switch::on("VICTORY_STAGE43_BENCH_REUSE");
+        let (src,_) = host.upload_buffer(65536).expect("upload");
+        let dst = host.read_back_buffer(65536).expect("readback");
+        let base = private_bytes();
+        let mut lists: Vec<(ID3D12CommandAllocator,ID3D12GraphicsCommandList)> = Vec::new();
+        let report = |cycle: usize, phase: &str, began: std::time::Instant| {
+            let private = private_bytes();
+            println!("STAGE43_LISTS,{n},{commands},{reuse},{cycle},{phase},{:.3},{private},{}",began.elapsed().as_secs_f64()*1000.0,private as i128-base as i128);
+        };
+        println!("STAGE43_LISTS_HEADER,lists,commands,reuse,cycle,phase,ms,private_bytes,delta_from_base");
+        for cycle in 0..4 {
+            let began = std::time::Instant::now();
+            unsafe {
+                if lists.is_empty() {
+                    for _ in 0..n {
+                        let allocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None).unwrap();
+                        list.Close().unwrap();
+                        lists.push((allocator,list));
+                    }
+                }
+                report(cycle,"created_or_reused",began);
+                let began = std::time::Instant::now();
+                for (allocator,list) in &lists {
+                    allocator.Reset().unwrap();
+                    list.Reset(allocator,None).unwrap();
+                    for i in 0..commands {
+                        let at = (i % 256) as u64 * 256;
+                        list.CopyBufferRegion(&dst,at,&src,at,256);
+                    }
+                    list.Close().unwrap();
+                }
+                report(cycle,"recorded",began);
+                let began = std::time::Instant::now();
+                if reuse {
+                    for (allocator,list) in &lists {
+                        allocator.Reset().unwrap();
+                        list.Reset(allocator,None).unwrap();
+                        list.Close().unwrap();
+                    }
+                } else { lists.clear(); }
+                report(cycle,"retired",began);
+            }
+            let began = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            report(cycle,"after_100ms",began);
+        }
+        let began = std::time::Instant::now();
+        drop(lists);
+        report(4,"released",began);
+        let began = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        report(4,"after_1s",began);
+    }
+
 }

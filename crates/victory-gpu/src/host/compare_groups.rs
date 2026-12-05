@@ -8,6 +8,19 @@ use std::sync::OnceLock;
 pub(super) struct Groups<K> {
     groups: Vec<(K, u64, Vec<usize>)>,
     lookup: Option<HashMap<K, usize>>,
+    adaptive: bool,
+    seen: usize,
+}
+
+static PROMOTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn stage43_adaptive() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE43_ADAPTIVE_GROUPS"))
+}
+pub(super) fn log() {
+    if stage43_adaptive() {
+        tracing::info!(promotions = PROMOTIONS.load(std::sync::atomic::Ordering::Relaxed), "stage43 adaptive hash grouping (cumulative)");
+    }
 }
 
 pub(super) fn enabled() -> bool {
@@ -20,9 +33,30 @@ impl<K: Copy + Eq + Hash> Groups<K> {
         Self {
             groups: Vec::new(),
             lookup: indexed.then(|| HashMap::with_capacity(hint.min(1024))),
+            adaptive: false,
+            seen: 0,
         }
     }
+    /// Start linearly. Actual distinct groups, not just declared ranges,
+    /// determine when indexing pays for its construction and hashing costs.
+    pub(super) fn for_plan(indexed: bool, hint: usize) -> Self {
+        if !stage43_adaptive() { return Self::new(indexed && hint >= 32, hint); }
+        Self::adaptive(indexed, hint)
+    }
+    fn adaptive(indexed: bool, hint: usize) -> Self {
+        let mut g = Self::new(false, hint);
+        g.adaptive = indexed && hint >= 2048;
+        g
+    }
     pub(super) fn add(&mut self, key: K, pieces: u64, index: usize) {
+        if self.adaptive && self.lookup.is_none() {
+            self.seen += 1;
+            if self.seen >= 512 && self.groups.len() >= 192 {
+                self.lookup = Some(self.groups.iter().enumerate().map(|(i, (k, ..))| (*k, i)).collect());
+                self.adaptive = false;
+                PROMOTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let at = if let Some(lookup) = &mut self.lookup {
             *lookup.entry(key).or_insert(self.groups.len())
         } else {
@@ -69,6 +103,35 @@ mod tests {
         let c = (1, 2, 0, 65536, 1, (0,1));
         let g = group(&[(a,1),(b,2),(a,3),(c,4)], true);
         assert_eq!(g, vec![(a,4,vec![0,2]),(b,2,vec![1]),(c,4,vec![3])]);
+    }
+    #[test]
+    fn stage43_adaptive_groups_match_linear_and_promote_only_large_distinct_sets() {
+        for n in [32, 512, 2048, 5620, 12000] {
+            for distinct in [1, 8, 32, 128, 256, 1024] {
+                let input = jobs(n, distinct);
+                let mut g = Groups::adaptive(true, n);
+                for (i, &(key, count)) in input.iter().enumerate() { g.add(key, count, i); }
+                if n < 2048 || distinct < 192 { assert!(g.lookup.is_none()); }
+                if n >= 2048 && distinct == 1024 { assert!(g.lookup.is_some()); }
+                assert_eq!(g.finish(), group(&input, false));
+            }
+        }
+    }
+    #[test]
+    #[ignore = "CPU-only distinct-group crossover benchmark"]
+    fn stage43_adaptive_group_costs() {
+        for (n, distinct) in [(512,128),(2048,8),(2048,128),(2048,512),(5620,8),(5620,128),(5620,1024),(12000,2048)] {
+            let input = jobs(n, distinct);
+            for mode in [0,1,2,2,1,0] {
+                let t = std::time::Instant::now();
+                for _ in 0..200 {
+                    let mut g = if mode == 2 { Groups::adaptive(true, n) } else { Groups::new(mode == 1,n) };
+                    for (i, &(key, count)) in std::hint::black_box(&input).iter().enumerate() { g.add(key,count,i); }
+                    std::hint::black_box(g.finish());
+                }
+                println!("STAGE43_GROUP,{n},{distinct},{mode},{:.3}",t.elapsed().as_secs_f64()*1e6/200.0);
+            }
+        }
     }
     #[test]
     #[ignore = "CPU-only grouping microbenchmark"]

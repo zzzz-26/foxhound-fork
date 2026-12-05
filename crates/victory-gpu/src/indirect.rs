@@ -882,7 +882,16 @@ void main() {
     fn card_compare_pair(single_fast: bool, batch_fast: bool, tree: bool) { card_compare_pair_lanes(single_fast, batch_fast, tree, 64, 64); }
 
     fn card_compare_pair_lanes(single_fast: bool, batch_fast: bool, tree: bool, lanes: u32, batch_threads: u32) {
-        let mut warp = WarpHarness::new().expect("WARP adapter required for compare correctness");
+        card_compare_pair_lanes_on(single_fast,batch_fast,tree,lanes,batch_threads,false);
+    }
+    fn card_compare_pair_lanes_on(single_fast: bool, batch_fast: bool, tree: bool, lanes: u32, batch_threads: u32, hardware: bool) {
+        let mut warp = WarpHarness::on(!hardware).expect("D3D12 adapter required for compare correctness");
+        if hardware {
+            let desc = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(warp.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1()).unwrap() };
+            println!("STAGE43_HASH_ADAPTER,{}", String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'));
+        }
         let source = |s,fast,threads| if lanes == 64 { crate::host::card_hash_source(s, fast, tree) } else { crate::host::card_hash_folded_source(s, lanes, threads) };
         let single = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE, single_fast, lanes)).expect("CARD_COMPARE must compile");
         let batch = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE_BATCH, batch_fast, batch_threads)).expect("CARD_COMPARE_BATCH must compile");
@@ -1001,7 +1010,23 @@ void main() {
             ("logical256_physical64",false,false,256,64)], "STAGE42_HASH");
     }
 
+    #[test]
+    #[ignore = "hardware mixed-geometry correctness on shared write-back memory"]
+    fn stage43_shared_hash_correctness() {
+        card_compare_pair_lanes_on(false,false,false,256,64,true);
+    }
+
+    #[test]
+    #[ignore = "hardware write-back shared-memory hash timestamps"]
+    fn stage43_shared_hash_costs() {
+        card_compare_costs_on(&[("logical256_physical256",false,false,256,256),
+            ("logical256_physical64",false,false,256,64)], "STAGE43_SHARED_HASH", true);
+    }
+
     fn card_compare_costs_variants(variants: &[(&str,bool,bool,u32,u32)], label: &str) {
+        card_compare_costs_on(variants,label,false);
+    }
+    fn card_compare_costs_on(variants: &[(&str,bool,bool,u32,u32)], label: &str, shared_only: bool) {
         let mut gpu = WarpHarness::on(false).expect("hardware D3D12 adapter required");
         let psos: Vec<_> = variants.iter().map(|&(_,fast,tree,lanes,threads)| {
             let source = if lanes == 64 { crate::host::card_hash_source(crate::host::CARD_COMPARE,fast,tree) }
@@ -1009,8 +1034,8 @@ void main() {
             compile_cs(&gpu.device,&source).expect("compare shader")
         }).collect();
         const BYTES: u64 = 256 << 20;
-        let (upload, data, upload_gpu) = gpu.upload_buffer(BYTES);
-        let local = gpu.default_uav(BYTES);
+        let (upload, data, upload_gpu) = if shared_only { gpu.shared_buffer(BYTES) } else { gpu.upload_buffer(BYTES) };
+        let local = (!shared_only).then(|| gpu.default_uav(BYTES));
         let hashes = gpu.default_uav(64 << 10);
         let differs = gpu.default_uav(64 << 10);
         // SAFETY: the mapped upload range is ours, then all buffers live
@@ -1021,7 +1046,7 @@ void main() {
                 x ^= x << 13; x ^= x >> 17; x ^= x << 5;
                 data.cast::<u32>().add(i).write(x);
             }
-            gpu.list.CopyBufferRegion(&local, 0, &upload, 0, BYTES);
+            if let Some(local) = &local { gpu.list.CopyBufferRegion(local, 0, &upload, 0, BYTES); }
         }
         gpu.submit_and_wait();
         let (stamps, readback, frequency, local_gpu, hashes_gpu, differs_gpu) = unsafe {
@@ -1044,10 +1069,13 @@ void main() {
                 .and_then(|a| a.GetDesc1()).unwrap();
             println!("stage4 adapter: {}", String::from_utf16_lossy(&adapter.Description).trim_end_matches('\0'));
             (stamps.unwrap(), back.unwrap(), gpu.queue.GetTimestampFrequency().unwrap().max(1),
-                local.GetGPUVirtualAddress(), hashes.GetGPUVirtualAddress(), differs.GetGPUVirtualAddress())
+                local.as_ref().map(|b| b.GetGPUVirtualAddress()), hashes.GetGPUVirtualAddress(), differs.GetGPUVirtualAddress())
         };
         println!("{label},placement,mib,mode,variant,sample,gpu_ms");
-        for (placement, source_gpu) in [("local", local_gpu), ("upload", upload_gpu)] {
+        let mut placements = Vec::new();
+        if let Some(local_gpu) = local_gpu { placements.push(("local",local_gpu)); }
+        placements.push((if shared_only { "shared_writeback" } else { "upload" },upload_gpu));
+        for (placement, source_gpu) in placements {
             for mib in [1u32, 16, 64, 174, 256] {
                 let pieces = mib * 16;
                 let size = mib << 20;

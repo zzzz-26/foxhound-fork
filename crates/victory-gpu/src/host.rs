@@ -659,6 +659,7 @@ fn sweep() {
         crate::shadow::trim_idle_snapshots();
         send::trim_adaptive();
         upload_blocks::trim();
+        crate::pooled::stage43_trim();
         if crate::residency::pressured() {
             trim_spare_chunks(if crate::residency::critical_commit() { 0 } else { spare_warm() });
             crate::texback::trim_pool();
@@ -3394,6 +3395,8 @@ struct CardWork {
     /// scattered spans of one copy into a single dispatch.
     batch_root: ID3D12RootSignature,
     batch_pso: ID3D12PipelineState,
+    /// Optional 64 physical threads, 256 logical hash lanes, same roots.
+    pc_hash: Option<(ID3D12PipelineState, ID3D12PipelineState)>,
     /// Persistent upload ring of `[piece, out_at_bytes]` job entries read by
     /// [`CARD_COMPARE_BATCH`] (buffer, mapping, bytes).
     jobs: (ID3D12Resource, usize, u64),
@@ -3413,6 +3416,39 @@ struct CardWork {
     result_leases: retired_arena::Arena,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
+}
+
+static STAGE43_HASH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+fn stage43_hash_auto() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE43_HASH_AUTO"))
+}
+fn stage43_large_hash(size: u64, pieces: u64) -> bool {
+    size >= 64 << 20 && pieces >= 1024
+}
+impl CardWork {
+    fn folded(&self, shadow: &crate::shadow::Shadow, size: u64, pieces: u64) -> bool {
+        let selected = self.pc_hash.is_some() && stage43_large_hash(size, pieces) && shadow.hash_pc_backing();
+        if selected {
+            STAGE43_HASH[0].fetch_add(1, Ordering::Relaxed);
+            STAGE43_HASH[1].fetch_add(pieces, Ordering::Relaxed);
+        }
+        selected
+    }
+    fn hash_pso(&self, batch: bool, folded: bool) -> &ID3D12PipelineState {
+        if folded && let Some((single, batched)) = &self.pc_hash {
+            return if batch { batched } else { single };
+        }
+        if batch { &self.batch_pso } else { &self.pso }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stage43_hash_geometry_only_for_large_backing_and_dispatch() {
+    assert!(!stage43_large_hash(4 << 20, 1024));
+    assert!(!stage43_large_hash(128 << 20, 1023));
+    assert!(stage43_large_hash(64 << 20, 1024));
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
@@ -7158,7 +7194,7 @@ mod torn;
 mod traffic;
 pub(crate) mod two_queues;
 pub(crate) mod upcheck;
-mod upload_blocks;
+pub(crate) mod upload_blocks;
 mod compare_groups;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_stamps, stamp_sent};
@@ -7797,6 +7833,24 @@ impl Host {
                         },
                         ..Default::default()
                     })?;
+            // Do not change the logical lane count, CPU verification or
+            // either root layout. A failed optional compile is nonfatal.
+            let mut auto = stage43_hash_auto() && lanes == 256 && threads == lanes && !self.software;
+            #[cfg(feature = "diagnostics")]
+            { auto &= !crate::replay::record::on(); }
+            let pc_hash = if auto {
+                let make = |blob: &ID3DBlob, root: &ID3D12RootSignature| -> windows::core::Result<ID3D12PipelineState> {
+                    self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: blob.GetBufferPointer().cast(), BytecodeLength: blob.GetBufferSize() },
+                        ..Default::default()
+                    })
+                };
+                match pair(64).and_then(|(a,b)| Ok((make(&a,&root)?,make(&b,&batch_root)?))) {
+                    Ok(p) => { tracing::info!("stage43 automatic PC-backed hash geometry enabled"); Some(p) }
+                    Err(e) => { tracing::warn!(error = %e, "stage43 alternate hash unavailable; keeping original PSOs"); None }
+                }
+            } else { None };
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
             #[cfg(feature = "diagnostics")]
@@ -7809,6 +7863,7 @@ impl Host {
                 pso,
                 batch_root,
                 batch_pso,
+                pc_hash,
                 jobs: (jobs, jobs_data as usize, JOBS),
                 jobs_taken: 0,
                 job_leases: Default::default(),
@@ -8094,7 +8149,7 @@ impl Host {
                     if let Some(t) = phase_times.as_ref() {
                         t.stamp(list, 1);
                     }
-                    let mut bound_batch: Option<bool> = None;
+                    let mut bound_batch: Option<(bool,bool)> = None;
                     let batch_enabled = card_batch();
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
                     let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
@@ -8190,9 +8245,10 @@ impl Host {
                                 fits
                             });
                         if let Some(total_pieces) = batch_pieces {
-                            if bound_batch != Some(true) {
+                            let folded = work.folded(shadow, size, u64::from(total_pieces));
+                            if bound_batch != Some((true,folded)) {
                                 list.SetComputeRootSignature(&work.batch_root);
-                                list.SetPipelineState(&work.batch_pso);
+                                list.SetPipelineState(work.hash_pso(true,folded));
                                 list.SetComputeRootShaderResourceView(2, jobs_gpu);
                                 list.SetComputeRootUnorderedAccessView(4, differs_gpu);
                                 if audit {
@@ -8205,7 +8261,7 @@ impl Host {
                                         },
                                     );
                                 }
-                                bound_batch = Some(true);
+                                bound_batch = Some((true,folded));
                             }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
                             list.SetComputeRootUnorderedAccessView(3, before_gpu);
@@ -8229,9 +8285,10 @@ impl Host {
                             );
                             CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
                         } else {
-                            if bound_batch != Some(false) {
+                            let folded = runs.len() == 1 && work.folded(shadow, size, total_pieces_u64);
+                            if bound_batch != Some((false,folded)) {
                                 list.SetComputeRootSignature(&work.root);
-                                list.SetPipelineState(&work.pso);
+                                list.SetPipelineState(work.hash_pso(false,folded));
                                 list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                                 if audit {
                                     list.SetComputeRootUnorderedAccessView(
@@ -8243,7 +8300,7 @@ impl Host {
                                         },
                                     );
                                 }
-                                bound_batch = Some(false);
+                                bound_batch = Some((false,folded));
                             }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
@@ -8433,8 +8490,8 @@ impl Host {
                             mode: u32,
                             gate: (u32, u32),
                         }
-                        let mut groups = compare_groups::Groups::new(
-                            compare_groups::enabled() && plan.ranges.len() >= 32, plan.ranges.len());
+                        let mut groups = compare_groups::Groups::for_plan(
+                            compare_groups::enabled(), plan.ranges.len());
                         for (idx, r) in plan.ranges.iter().enumerate() {
                             let Some((span, _)) = r.job() else {
                                 continue;
@@ -8463,7 +8520,7 @@ impl Host {
                             groups.add(key, u64::from(span.pieces), idx);
                         }
                         let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
-                        let mut bound_batch: Option<bool> = None;
+                        let mut bound_batch: Option<(bool,bool)> = None;
                         let mut last_bound = (0u64, 0u64);
                         for (key, total_pieces_u64, indices) in groups.finish() {
                             let batch_pieces = (indices.len() > 1)
@@ -8475,9 +8532,10 @@ impl Host {
                                     fits
                                 });
                             if let Some(total_pieces) = batch_pieces {
-                                if bound_batch != Some(true) {
+                                let folded = work.folded(&plan.ranges[indices[0]].shadow, u64::from(key.size), u64::from(total_pieces));
+                                if bound_batch != Some((true,folded)) {
                                     list.SetComputeRootSignature(&work.batch_root);
-                                    list.SetPipelineState(&work.batch_pso);
+                                    list.SetPipelineState(work.hash_pso(true,folded));
                                     list.SetComputeRootShaderResourceView(2, jobs_gpu);
                                     list.SetComputeRootUnorderedAccessView(4, differs_gpu);
                                     if audit {
@@ -8490,7 +8548,7 @@ impl Host {
                                             },
                                         );
                                     }
-                                    bound_batch = Some(true);
+                                    bound_batch = Some((true,folded));
                                     last_bound = (0, 0);
                                 }
                                 if last_bound != (key.buf_gpu, key.before_gpu) {
@@ -8520,9 +8578,10 @@ impl Host {
                                 );
                                 CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
                             } else {
-                                if bound_batch != Some(false) {
+                                let folded = indices.len() == 1 && work.folded(&plan.ranges[indices[0]].shadow, u64::from(key.size), total_pieces_u64);
+                                if bound_batch != Some((false,folded)) {
                                     list.SetComputeRootSignature(&work.root);
-                                    list.SetPipelineState(&work.pso);
+                                    list.SetPipelineState(work.hash_pso(false,folded));
                                     list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                                     if audit {
                                         list.SetComputeRootUnorderedAccessView(
@@ -8534,7 +8593,7 @@ impl Host {
                                             },
                                         );
                                     }
-                                    bound_batch = Some(false);
+                                    bound_batch = Some((false,folded));
                                     last_bound = (0, 0);
                                 }
                                 if last_bound != (key.buf_gpu, key.before_gpu) {
@@ -15236,6 +15295,12 @@ impl Meter {
             }
             log_hash_census(frames);
             upload_blocks::log();
+            compare_groups::log();
+            if stage43_hash_auto() {
+                let [selected_groups, selected_pieces] = STAGE43_HASH.each_ref().map(|n| n.load(Ordering::Relaxed));
+                tracing::info!(selected_groups, selected_pieces, "stage43 PC-backed hash geometry (cumulative)");
+            }
+            crate::pooled::stage43_log();
             hash_coverage::line(frames);
             log_descriptor_dirty();
             phase_times::line();

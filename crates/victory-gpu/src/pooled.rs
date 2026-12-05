@@ -33,8 +33,61 @@ fn parse_buffer_pool(raw: Option<&str>) -> bool {
 /// to 25.8 ms a frame, with video memory creeping on a 6 GB card (card heaps go back only
 /// when the last buffer placed in them does).
 fn buffer_pool_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if stage43_bounded() && crate::replay::record::on() { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_buffer_pool(std::env::var("VICTORY_BUFFER_POOL").ok().as_deref()))
+}
+
+// Charge the full live heap lifetime (including driver references retained
+// by a placed resource), not merely the registry's active cursors.
+use crate::host::upload_blocks::{Charge, attach_charge};
+static STAGE43_SHARED_LIVE: AtomicU64 = AtomicU64::new(0);
+static STAGE43_CARD_LIVE: AtomicU64 = AtomicU64::new(0);
+static STAGE43_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+fn stage43_bounded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE43_BOUNDED_POOL"))
+}
+fn stage43_limit(card: bool, pressure: bool, critical: bool, over_budget: bool) -> u64 {
+    if critical || (card && over_budget) { return 0; }
+    match (card, pressure) {
+        (false, false) => 128 << 20,
+        (false, true) => 32 << 20,
+        (true, false) => 64 << 20,
+        (true, true) => 16 << 20,
+    }
+}
+/// None = refuse optional heap growth, Some(None) = old policy, otherwise
+/// a lifetime charge reserved before the potentially concurrent allocation.
+fn stage43_charge(card: bool) -> Option<Option<Charge>> {
+    if !stage43_bounded() { return Some(None); }
+    let limit = stage43_limit(card, crate::residency::pressured(),
+        crate::residency::critical_commit() || crate::residency::physical_critical(),
+        card && crate::resource::over_budget());
+    let (live, bytes) = if card { (&STAGE43_CARD_LIVE, CARD_BLOCK) } else { (&STAGE43_SHARED_LIVE, SHARED_BLOCK) };
+    let charge = Charge::take_from(live, bytes, limit);
+    if charge.is_none() { STAGE43_REFUSED[usize::from(card)].fetch_add(1, Ordering::Relaxed); }
+    charge.map(Some)
+}
+pub(crate) fn stage43_trim() {
+    if !buffer_pool_on() || !stage43_bounded() { return; }
+    let critical = crate::residency::critical_commit() || crate::residency::physical_critical();
+    let pressure = crate::residency::pressured();
+    trim_shared_pool(pressure, critical);
+    if critical || crate::resource::over_budget() {
+        // Placed card buffers own their heap references independently. No
+        // live resource is evicted, and unused cursor tails are not reused.
+        let old = std::mem::take(&mut CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).active);
+        drop(old);
+    }
+}
+pub(crate) fn stage43_log() {
+    if !buffer_pool_on() || !stage43_bounded() { return; }
+    let [shared_refused, card_refused] = STAGE43_REFUSED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    tracing::info!(shared_live_bytes = STAGE43_SHARED_LIVE.load(Ordering::Relaxed),
+        card_live_bytes = STAGE43_CARD_LIVE.load(Ordering::Relaxed), shared_refused, card_refused,
+        "stage43 bounded shared and card heaps (cumulative)");
 }
 
 fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
@@ -105,13 +158,13 @@ impl SharedBlock {
         hit
     }
 
-    fn find_run(&self, slots: u16) -> Option<u16> {
+    fn find_run(words: &[u64; 4], slots: u16) -> Option<u16> {
         let n = usize::from(slots);
         if n == 0 || n > SHARED_SLOTS {
             return None;
         }
         let mut run = 0usize;
-        for (w, &word) in self.taken.iter().enumerate() {
+        for (w, &word) in words.iter().enumerate() {
             if word == 0 {
                 let run_start = w * 64 - run;
                 run += 64;
@@ -147,7 +200,13 @@ impl SharedBlock {
     }
 
     fn alloc_slots(&mut self, slots: u16) -> Option<(u16, bool)> {
-        let first = self.find_run(slots)?;
+        self.alloc_slots_with_policy(slots, stage43_bounded())
+    }
+
+    fn alloc_slots_with_policy(&mut self, slots: u16, fresh_only: bool) -> Option<(u16, bool)> {
+        // Bounded mode never aliases a previous resource's heap range.
+        // Keep the old rest-based recycling path only in legacy mode.
+        let first = Self::find_run(if fresh_only { &self.ever_used } else { &self.taken }, slots)?;
         Self::mark_range(&mut self.taken, first, slots);
         let needs_zero = Self::any_set(&self.ever_used, first, slots);
         Self::mark_range(&mut self.ever_used, first, slots);
@@ -242,7 +301,7 @@ impl SharedPool {
         while i < self.blocks.len() {
             self.blocks[i].retire_rested(now_ms);
             if self.blocks[i].is_empty() {
-                if empty >= max_spares {
+                if empty >= max_spares || (stage43_bounded() && self.blocks[i].ever_used.iter().all(|&w| w == u64::MAX)) {
                     dropped.push(self.blocks.swap_remove(i));
                     continue;
                 }
@@ -380,6 +439,7 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
     let (block_id, first_slot, heap, needs_zero) = match existing {
         Some(found) => found,
         None => {
+            let charge = stage43_charge(false)?;
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: SHARED_BLOCK,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -403,6 +463,7 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
                 return None;
             };
             let heap = heap?;
+            if let Some(charge) = charge { attach_charge(&heap, charge).ok()?; }
             POOL_STATS[STAT_SHARED_HEAPS].fetch_add(1, Ordering::Relaxed);
             let (block_id, first_slot) = {
                 let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -492,6 +553,7 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
     let (heap, first_slot) = match existing {
         Some(found) => found,
         None => {
+            let charge = stage43_charge(true)?;
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: CARD_BLOCK,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -513,6 +575,7 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
                 return None;
             };
             let heap = heap?;
+            if let Some(charge) = charge { attach_charge(&heap, charge).ok()?; }
             POOL_STATS[STAT_CARD_HEAPS].fetch_add(1, Ordering::Relaxed);
             // (Its buffers are placed, and only a heap can be marked:
             // `VICTORY_RESIDENCY_PRIORITY`.)
@@ -552,4 +615,44 @@ fn trim_shared_pool(pressured: bool, critical: bool) {
         .unwrap_or_else(|e| e.into_inner())
         .trim(now_ms, max_spares);
     drop(dropped);
+}
+
+#[cfg(test)]
+mod stage43_tests {
+    use super::*;
+    #[test]
+    fn stage43_shared_heap_never_reuses_returned_offsets() {
+        let mut block = SharedBlock::new(1, None);
+        let (a, zero) = block.alloc_slots_with_policy(64, true).unwrap();
+        assert_eq!(a,0);
+        assert!(!zero);
+        block.give(a,64,1);
+        block.retire_rested(REST_MS + 1);
+        assert!(block.is_empty());
+        let (b, zero) = block.alloc_slots_with_policy(64, true).unwrap();
+        assert_eq!(b,64);
+        assert!(!zero);
+        block.cancel(b,64);
+        assert_eq!(block.alloc_slots_with_policy(128,true),Some((128,false)));
+        assert_eq!(block.alloc_slots_with_policy(1,true),None);
+    }
+    #[test]
+    fn stage43_pool_growth_limits_and_lifetime_charges() {
+        assert_eq!(stage43_limit(false, false, false, false), 128 << 20);
+        assert_eq!(stage43_limit(false, true, false, true), 32 << 20);
+        assert_eq!(stage43_limit(true, false, false, false), 64 << 20);
+        assert_eq!(stage43_limit(true, true, false, false), 16 << 20);
+        for card in [false,true] {
+            assert_eq!(stage43_limit(card,false,true,false),0);
+        }
+        assert_eq!(stage43_limit(true,false,false,true),0);
+        static LIVE: AtomicU64 = AtomicU64::new(0);
+        let a = Charge::take_from(&LIVE, SHARED_BLOCK, 2 * SHARED_BLOCK).unwrap();
+        let b = Charge::take_from(&LIVE, SHARED_BLOCK, 2 * SHARED_BLOCK).unwrap();
+        assert!(Charge::take_from(&LIVE, SHARED_BLOCK, SHARED_BLOCK).is_none());
+        drop(a);
+        assert!(Charge::take_from(&LIVE, SHARED_BLOCK, SHARED_BLOCK).is_none());
+        drop(b);
+        assert_eq!(LIVE.load(Ordering::Relaxed),0);
+    }
 }
