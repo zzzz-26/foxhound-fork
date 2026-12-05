@@ -915,3 +915,78 @@ fn probe_kind(host: &crate::host::Host, kind: Kind) -> Result<(bool, bool, u64),
     crate::host::retire_resource(buffer);
     looked.map(|(pattern_ok, zeros_ok)| (pattern_ok, zeros_ok, map_us))
 }
+
+
+// Offline only: establish sparse buffer mapping/readback support, actual
+// heap charge and mapping overhead before enabling tiled windows in a title.
+#[cfg(test)]
+#[test]
+#[ignore = "hardware sparse buffer probe; no game required"]
+fn stage44_sparse_window_residency() {
+    let host = host().expect("D3D12 host");
+    const PAGES: u32 = 512;
+    let len = u64::from(PAGES) * TILE;
+    println!("STAGE44_SPARSE_HEADER,kind,stride,virtual_bytes,mapped_bytes,pool_heap_bytes,alloc_ms,map_ms,map_calls,verify_ms");
+    let mut completed = 0;
+    for kind in Kind::ALL {
+        if !usable(kind) { println!("STAGE44_SPARSE_UNSUPPORTED,{}", kind.name()); continue; }
+        // Separate density cases; the pool can reuse returned tiles only
+        // through its normal lifetime rules. Report whole heap memory too.
+        for stride in [16u32, 4, 2] {
+            let Some(resource) = reserved_buffer(len) else { println!("STAGE44_SPARSE_UNSUPPORTED,{},reserved",kind.name()); break; };
+            let began = std::time::Instant::now();
+            let mut tiles = Vec::new();
+            for page in (0..PAGES).step_by(stride as usize) {
+                let Some(tile) = take(kind) else { break; };
+                let byte = (page % 251 + 1) as u8;
+                unsafe { std::ptr::write_bytes(tile.cpu(), byte, TILE as usize); }
+                tiles.push((page,tile));
+            }
+            let alloc_ms = began.elapsed().as_secs_f64()*1000.0;
+            if tiles.len() != PAGES.div_ceil(stride) as usize {
+                for (_,tile) in tiles { give_back(tile); }
+                println!("STAGE44_SPARSE_UNSUPPORTED,{},tile_allocation", kind.name());
+                break;
+            }
+            let before = STATS[0].load(Ordering::Relaxed);
+            let began = std::time::Instant::now();
+            // Same heap-local batch representation as map_pending; this
+            // isolated test owns the queue and has no title submissions.
+            let mut calls: Vec<Call> = Vec::new();
+            for (page,tile) in &tiles {
+                let at = if let Some(i) = calls.iter().position(|c| c.heap.as_ref().is_some_and(|h|h.as_raw()==tile.heap.as_raw())) { i }
+                    else { calls.push(Call { heap: Some(tile.heap.clone()),kind: Some(kind),pages: Vec::new(),flags: Vec::new(),starts: Vec::new(),unmaps: 0 }); calls.len()-1 };
+                let c = &mut calls[at];
+                c.pages.push(*page); c.flags.push(D3D12_TILE_RANGE_FLAG_NONE); c.starts.push(tile.tile_index);
+            }
+            for call in &calls { issue(host.queue(), &resource, call); }
+            let map_ms = began.elapsed().as_secs_f64()*1000.0;
+            let map_calls = STATS[0].load(Ordering::Relaxed)-before;
+            let pool_bytes = KIND_STATS[kind.index()][3].load(Ordering::Relaxed)*heap_bytes();
+            let began = std::time::Instant::now();
+            let back = host.read_back_buffer(len).expect("sparse readback");
+            crate::host::upcheck::run(host, |list| unsafe { list.CopyBufferRegion(&back,0,&resource,0,len); }).expect("sparse readback completed");
+            let mut data = std::ptr::null_mut();
+            unsafe {
+                back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: len as usize }), Some(&mut data)).unwrap();
+                assert!(!data.is_null());
+                let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len as usize);
+                for (page,chunk) in bytes.chunks_exact(TILE as usize).enumerate() {
+                    let expected = if page % stride as usize == 0 { (page % 251 + 1) as u8 } else { 0 };
+                    assert!(chunk.iter().all(|&b| b == expected), "sparse page {page}");
+                }
+                back.Unmap(0,Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            }
+            println!("STAGE44_SPARSE,{},{stride},{len},{},{pool_bytes},{alloc_ms:.3},{map_ms:.3},{map_calls},{:.3}",kind.name(),tiles.len() as u64*TILE,began.elapsed().as_secs_f64()*1000.0);
+            // Queue unmap before returning tiles; wait for this operation
+            // explicitly, then use the normal retirement path.
+            let unmaps = Call { heap: None, kind: None, pages: tiles.iter().map(|(p,_)|*p).collect(),
+                flags: vec![D3D12_TILE_RANGE_FLAG_NULL;tiles.len()], starts: vec![0;tiles.len()],unmaps:tiles.len() as u32 };
+            issue(host.queue(), &resource, &unmaps);
+            crate::host::upcheck::run(host, |_| {}).expect("sparse unmap completed");
+            for (_,tile) in tiles { give_back(tile); }
+            completed+=1;
+        }
+    }
+    if completed == 0 { println!("STAGE44_INCONCLUSIVE,no supported sparse window cases"); }
+}

@@ -121,6 +121,12 @@ struct List {
     uploads: std::sync::Mutex<Vec<Upload>>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
+    /// Only private thin-list backing shells may leave a submission without
+    /// a replacement recorder. No public/native title list uses this path.
+    #[cfg(windows)]
+    lazy_back: bool,
+    #[cfg(windows)]
+    back_detached: bool,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -417,6 +423,10 @@ pub(crate) fn stage24_pool_line() {
     let (count_cap, scratch_cap_bytes) = stage24_idle_caps();
     tracing::info!(reused, created_or_attempted, returned, refused, trimmed, trimmed_scratch_bytes,
         count, scratch_bytes, count_cap, scratch_cap_bytes, "stage24 idle list pool");
+    if stage44_lazy_back() {
+        let [detached, acquired, repeated] = STAGE44_BACK.each_ref().map(|n| n.swap(0, Relaxed));
+        tracing::info!(detached, acquired, repeated, "stage44 on-demand physical recorders");
+    }
 }
 
 /// Whether host lists that have run are used again (on by default;
@@ -425,6 +435,45 @@ pub(crate) fn stage24_pool_line() {
 fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn stage44_lazy_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    if crate::replay::record::on() { return false; }
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE44_LAZY_BACK"))
+}
+
+// Detachments without eager replacements, acquisitions at reset, and
+// repeated submissions without a reset (the old empty-list semantics).
+#[cfg(windows)]
+static STAGE44_BACK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(windows)]
+fn take_submit_host(list: &mut List) -> Option<crate::host::HostList> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if list.lazy_back {
+        if let Some(host) = list.host.take() {
+            list.back_detached = true;
+            STAGE44_BACK[0].fetch_add(1, Relaxed);
+            return Some(host);
+        }
+        // A second submission of this same recording used to run an
+        // empty replacement. Keep that behavior without parking it on
+        // the shell afterward. Failure to acquire the initial recorder
+        // is not a successful detach and must not take this path.
+        if list.back_detached {
+            let host = fresh_list()?;
+            host.leave_open();
+            STAGE44_BACK[2].fetch_add(1, Relaxed);
+            return Some(host);
+        }
+        return None;
+    }
+    let fresh = fresh_list()?;
+    fresh.leave_open();
+    list.host.replace(fresh)
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -572,6 +621,134 @@ fn stage24b_cold_trim_preserves_warm_demand() {
     assert_eq!(n(60_000, 0, 1 << 30, 0, 512), 4);
 }
 
+#[cfg(all(windows, test, feature = "diagnostics"))]
+mod stage44_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+
+    fn ptr(shell: &mut List) -> This { std::ptr::from_mut(shell).cast_const().cast() }
+    fn begin(shell: &mut List) {
+        let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+        assert_eq!(reset(ptr(shell), allocator, std::ptr::null()), S_OK);
+        assert!(shell.host.is_some(), "physical recorder unavailable");
+    }
+    fn run(host: &crate::host::Host, lists: Vec<Detached>, order: Vec<usize>) {
+        assert!(!order.is_empty());
+        {
+            let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
+            host.execute(&runs); // synchronous, including the GPU completion fence
+        }
+        recycle(lists, &order);
+    }
+    fn verify(back: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, n: usize, byte: u8) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: caller waited for GPU completion; mapping holds n bytes.
+        unsafe {
+            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n }), Some(&mut data)).unwrap();
+            assert!(!data.is_null());
+            assert!(std::slice::from_raw_parts(data.cast::<u8>(), n).iter().all(|&b| b == byte));
+            back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+    }
+
+    #[test]
+    #[ignore = "standalone D3D12 test for detached private recorders and split waits"]
+    fn stage44_private_recorders_gpu_copy() {
+        let host = crate::host::host().expect("D3D12 host");
+        let (src, data) = host.upload_buffer(512).expect("upload");
+        let back = host.read_back_buffer(256).expect("readback");
+        unsafe { std::ptr::write_bytes(data, 0x39, 256); std::ptr::write_bytes(data.add(256), 0xc7, 256); }
+        let mut a = boxed_back(0, std::ptr::null(), false, true);
+        let mut b = boxed_back(0, std::ptr::null(), false, true);
+        assert!(a.host.is_none() && b.host.is_none());
+        begin(&mut a);
+        unsafe { a.host.as_ref().unwrap().list.CopyBufferRegion(&back, 0, &src, 0, 256); }
+        close(ptr(&mut a));
+        let pa = ptr(&mut a);
+        let (lists, order) = detach(&[pa]);
+        assert!(a.host.is_none() && a.back_detached);
+        assert_eq!(order, [0]);
+        run(host, lists, order);
+        verify(&back, 256, 0x39);
+        begin(&mut b);
+        // Exercise the cut submission path without introducing a real wait.
+        b.gate.push(ValueWait { address: 0, comparison: 8, reference: 0, wide: false });
+        unsafe { b.host.as_ref().unwrap().list.CopyBufferRegion(&back, 0, &src, 256, 256); }
+        close(ptr(&mut b));
+        let mut parts = detach_parts(&[ptr(&mut b)]);
+        assert!(b.host.is_none() && b.back_detached);
+        assert_eq!(parts.len(), 1);
+        let (waits, lists, order) = parts.pop().unwrap();
+        assert_eq!(waits.len(), 1);
+        run(host, lists, order);
+        verify(&back, 256, 0xc7);
+        // Across a different submission, the existing behavior is an
+        // empty list, not replay of the original writes.
+        let (lists, order) = detach(&[pa]);
+        assert!(a.host.is_none());
+        run(host, lists, order);
+        verify(&back, 256, 0xc7);
+        begin(&mut a);
+        assert!(!a.back_detached);
+        unsafe { a.host.as_ref().unwrap().list.CopyBufferRegion(&back, 0, &src, 0, 256); }
+        close(ptr(&mut a));
+        let (lists, order) = detach(&[pa]);
+        run(host, lists, order);
+        verify(&back, 256, 0x39);
+        println!("STAGE44_PRIVATE_COPY,verified_bytes=1024,split_waits=1,repeated_empty=1");
+    }
+
+    #[test]
+    #[ignore = "standalone recorder population benchmark, fence-retired GPU copies"]
+    fn stage44_recorder_population() {
+        let host = crate::host::host().expect("D3D12 host");
+        let lazy = stage44_lazy_back();
+        let n = std::env::var("VICTORY_STAGE44_BENCH_SHELLS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(128).clamp(16, 256);
+        let batch = 16;
+        let (src, data) = host.upload_buffer(256).expect("upload");
+        unsafe { std::ptr::write_bytes(data, 0xa7, 256); }
+        let back = host.read_back_buffer(n as u64 * 256).expect("readback");
+        let base = crate::copystat::process_memory().1;
+        let began = std::time::Instant::now();
+        let mut shells: Vec<_> = (0..n).map(|_| {
+            let mut s = boxed_back(0, std::ptr::null(), false, lazy);
+            if !lazy { assert!(s.host.is_some()); close(ptr(&mut s)); }
+            s
+        }).collect();
+        let report = |phase: &str, shells: &[Box<List>]| {
+            println!("STAGE44_RECORDERS,{lazy},{n},{phase},{},{},{},{:.3}",
+                shells.iter().filter(|s| s.host.is_some()).count(),
+                crate::host::ALIVE[0].load(Relaxed),
+                crate::copystat::process_memory().1 as i128 - base as i128,
+                began.elapsed().as_secs_f64() * 1000.0);
+        };
+        println!("STAGE44_RECORDERS_HEADER,lazy,shells,phase,parked_recorders,alive_recorders,private_delta,elapsed_ms");
+        report("shells_created", &shells);
+        for cycle in 0..3 {
+            for start in (0..n).step_by(batch) {
+                let end = (start + batch).min(n);
+                let mut pointers = Vec::new();
+                for (i, shell) in shells[start..end].iter_mut().enumerate() {
+                    begin(shell);
+                    unsafe { shell.host.as_ref().unwrap().list.CopyBufferRegion(&back, (start+i) as u64 * 256, &src, 0, 256); }
+                    close(ptr(shell));
+                    pointers.push(ptr(shell));
+                }
+                let (lists, order) = detach(&pointers);
+                assert_eq!(order.len(), end-start);
+                if start == 0 { report("first_detach", &shells); }
+                run(host, lists, order);
+            }
+            report(&format!("cycle_{cycle}_retired"), &shells);
+            verify(&back, n*256, 0xa7);
+            if lazy { assert!(shells.iter().all(|s| s.host.is_none())); }
+        }
+        shells.clear();
+        report("released_shells", &shells);
+    }
+}
+
 /// A wait for a memory value recorded into list `this`, with waits cut
 /// into lists (`crate::queue::cuts`). On the console the queue runs the
 /// list up to the wait, stands there until the value is in memory, and
@@ -681,16 +858,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = take_submit_host(list) else {
             continue;
         };
         // (Submitted again without a reset: it runs closed, empty.)
@@ -755,17 +926,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = take_submit_host(&mut *list) else {
                 continue;
             };
             // (Submitted again without a reset: it runs closed, empty.)
@@ -866,8 +1031,12 @@ fn new_list(
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    boxed_back(kind, pipeline, thin, false)
+}
+
+fn boxed_back(kind: u32, pipeline: This, thin: bool, lazy_back: bool) -> Box<List> {
     #[cfg(not(windows))]
-    let _ = thin;
+    let _ = (thin, lazy_back);
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -888,13 +1057,17 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: (!thin && !lazy_back).then(crate::host::host).flatten().and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
                 None
             }
         }),
+        #[cfg(windows)]
+        lazy_back,
+        #[cfg(windows)]
+        back_detached: false,
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -966,6 +1139,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.lazy_back {
+            list.back_detached = false;
+            if list.host.is_none() {
+                if let Some(host) = fresh_list() {
+                    host.leave_open();
+                    list.host = Some(host);
+                    STAGE44_BACK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
     }
     #[cfg(windows)]
     with_state_on("list call: reset", host_list_raw(this), this, |host, state| {

@@ -593,6 +593,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "hardware 4 MiB device-local pooled buffers"]
+    fn stage44_large_card_gpu_copy() {
+        let host = host().expect("D3D12 host");
+        adapter(host);
+        assert!(crate::switch::on("VICTORY_STAGE44_LARGE_CARD"));
+        let (src,data) = host.upload_buffer(256).expect("upload");
+        unsafe { std::ptr::write_bytes(data, 0x5b, 256); }
+        let mut buffers = Vec::new();
+        for _ in 0..8 {
+            let Some(buffer) = crate::pooled::alloc_pooled_card(host,4<<20) else {
+                println!("STAGE44_INCONCLUSIVE,large-card pool unavailable,placed={}",buffers.len()); return;
+            };
+            buffers.push(buffer);
+        }
+        let back = host.read_back_buffer(2048).expect("readback");
+        crate::host::upcheck::run(host, |list| unsafe {
+            for (i,buffer) in buffers.iter().enumerate() {
+                list.CopyBufferRegion(buffer,0,&src,0,256);
+                list.ResourceBarrier(&[transition(buffer,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&back,i as u64*256,buffer,0,256);
+            }
+        }).expect("large-card copies completed");
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 2048 }), Some(&mut p)).unwrap();
+            assert!(!p.is_null());
+            assert!(std::slice::from_raw_parts(p.cast::<u8>(),2048).iter().all(|&b|b==0x5b));
+            back.Unmap(0,Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+        println!("STAGE44_LARGE_CARD_COPY,placed=8,verified_bytes=2048");
+    }
+
+    #[test]
     #[ignore = "paced hardware allocation benchmark; compare prewarm off/on"]
     fn stage43_prewarm_paced_allocations() {
         let host = host().expect("D3D12 host");

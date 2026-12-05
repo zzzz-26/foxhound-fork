@@ -18,6 +18,19 @@ const CARD_SLOTS: usize = 64;
 const CARD_BLOCK: u64 = (CARD_SLOTS as u64) * SLOT; // 4 MiB
 const CARD_MAX: u64 = 1 << 20; // 16 slots
 const CARD_MAX_ACTIVE: usize = 2;
+const LARGE_CARD_MAX: u64 = 4 << 20;
+const LARGE_CARD_SLOTS: u16 = 256;
+const LARGE_CARD_BLOCK: u64 = LARGE_CARD_SLOTS as u64 * SLOT;
+fn stage44_pool_reclaim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE44_POOL_RECLAIM")) && stage43_bounded()
+}
+fn stage44_large_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE44_LARGE_CARD")) && stage43_bounded()
+}
+static STAGE44_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+static STAGE44_LARGE_PLACED: AtomicU64 = AtomicU64::new(0);
 const REST_MS: u64 = 2500;
 const SHARED_SPARES_NORMAL: usize = 2;
 
@@ -60,12 +73,12 @@ fn stage43_limit(card: bool, pressure: bool, critical: bool, over_budget: bool) 
 }
 /// None = refuse optional heap growth, Some(None) = old policy, otherwise
 /// a lifetime charge reserved before the potentially concurrent allocation.
-fn stage43_charge(card: bool) -> Option<Option<Charge>> {
+fn stage43_charge(card: bool, bytes: u64) -> Option<Option<Charge>> {
     if !stage43_bounded() { return Some(None); }
     let limit = stage43_limit(card, crate::residency::pressured(),
         crate::residency::critical_commit() || crate::residency::physical_critical(),
         card && crate::resource::over_budget());
-    let (live, bytes) = if card { (&STAGE43_CARD_LIVE, CARD_BLOCK) } else { (&STAGE43_SHARED_LIVE, SHARED_BLOCK) };
+    let live = if card { &STAGE43_CARD_LIVE } else { &STAGE43_SHARED_LIVE };
     let charge = Charge::take_from(live, bytes, limit);
     if charge.is_none() { STAGE43_REFUSED[usize::from(card)].fetch_add(1, Ordering::Relaxed); }
     charge.map(Some)
@@ -81,6 +94,10 @@ pub(crate) fn stage43_trim() {
         let old = std::mem::take(&mut CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).active);
         drop(old);
     }
+    if critical || pressure || crate::resource::over_budget() {
+        let old = std::mem::take(&mut LARGE_CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).active);
+        drop(old);
+    }
 }
 pub(crate) fn stage43_log() {
     if !buffer_pool_on() || !stage43_bounded() { return; }
@@ -88,6 +105,11 @@ pub(crate) fn stage43_log() {
     tracing::info!(shared_live_bytes = STAGE43_SHARED_LIVE.load(Ordering::Relaxed),
         card_live_bytes = STAGE43_CARD_LIVE.load(Ordering::Relaxed), shared_refused, card_refused,
         "stage43 bounded shared and card heaps (cumulative)");
+    if stage44_pool_reclaim() || stage44_large_card() {
+        tracing::info!(unusable_shared_heaps = STAGE44_RECLAIMED.load(Ordering::Relaxed),
+            large_card_placed = STAGE44_LARGE_PLACED.load(Ordering::Relaxed),
+            "stage44 pooled buffer admission (cumulative)");
+    }
 }
 
 fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
@@ -294,6 +316,20 @@ impl SharedPool {
         }
     }
 
+    /// Only on a failed allocation search. Never touch a live block or
+    /// a block that could satisfy the pending request with fresh offsets.
+    fn trim_unusable(&mut self, slots: u16) -> Vec<SharedBlock> {
+        let mut dropped = Vec::new();
+        let mut i = 0;
+        while i < self.blocks.len() {
+            let b = &self.blocks[i];
+            if b.is_empty() && SharedBlock::find_run(&b.ever_used, slots).is_none() {
+                dropped.push(self.blocks.swap_remove(i));
+            } else { i += 1; }
+        }
+        dropped
+    }
+
     fn trim(&mut self, now_ms: u64, max_spares: usize) -> Vec<SharedBlock> {
         let mut empty = 0usize;
         let mut dropped = Vec::new();
@@ -439,7 +475,12 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
     let (block_id, first_slot, heap, needs_zero) = match existing {
         Some(found) => found,
         None => {
-            let charge = stage43_charge(false)?;
+            if stage44_pool_reclaim() {
+                let old = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_unusable(slots);
+                STAGE44_RECLAIMED.fetch_add(old.len() as u64, Ordering::Relaxed);
+                drop(old); // driver destruction outside registry lock, before charging a new heap
+            }
+            let charge = stage43_charge(false, SHARED_BLOCK)?;
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: SHARED_BLOCK,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -518,9 +559,9 @@ impl CardBumpPool {
         Self { active: Vec::new() }
     }
 
-    fn take(&mut self, slots: u16) -> Option<(ID3D12Heap, u16)> {
+    fn take(&mut self, slots: u16, capacity: u16) -> Option<(ID3D12Heap, u16)> {
         for (heap, next) in &mut self.active {
-            if *next + slots <= CARD_SLOTS as u16 {
+            if *next + slots <= capacity {
                 let first = *next;
                 *next += slots;
                 return Some((heap.clone(), first));
@@ -529,8 +570,8 @@ impl CardBumpPool {
         None
     }
 
-    fn install(&mut self, heap: ID3D12Heap, taken_slots: u16) {
-        if self.active.len() >= CARD_MAX_ACTIVE
+    fn install(&mut self, heap: ID3D12Heap, taken_slots: u16, max_active: usize) {
+        if self.active.len() >= max_active
             && let Some((idx, _)) = self.active.iter().enumerate().max_by_key(|(_, (_, next))| *next)
         {
             self.active.swap_remove(idx);
@@ -540,22 +581,44 @@ impl CardBumpPool {
 }
 
 static CARD_POOL: Mutex<CardBumpPool> = Mutex::new(CardBumpPool::new());
+static LARGE_CARD_POOL: Mutex<CardBumpPool> = Mutex::new(CardBumpPool::new());
+
+// The large class shares the existing 64 MiB lifetime cap, rather than
+// adding another budget. No new large heap is admitted under pressure.
+fn card_class(size: u64, large_on: bool) -> Option<(bool, u64, u16, usize)> {
+    if size == 0 { return None; }
+    if size <= CARD_MAX { Some((false, CARD_BLOCK, CARD_SLOTS as u16, CARD_MAX_ACTIVE)) }
+    else if large_on && size <= LARGE_CARD_MAX { Some((true, LARGE_CARD_BLOCK, LARGE_CARD_SLOTS, 1)) }
+    else { None }
+}
 
 /// Sub-allocates a device-local UAV buffer of `size` bytes inside a zero-initialized 4 MiB
 /// `ID3D12Heap`, attaching the heap to each placed resource so the heap frees automatically
 /// when the last buffer placed on it drops.
 pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
-    if !buffer_pool_on() || size == 0 || size > CARD_MAX {
-        return None;
-    }
+    if !buffer_pool_on() { return None; }
+    let (large, block_bytes, capacity, max_active) = card_class(size, stage44_large_card())?;
+    let pool = if large { &LARGE_CARD_POOL } else { &CARD_POOL };
     let slots = size.div_ceil(SLOT) as u16;
-    let existing = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(slots);
+    let existing = pool.lock().unwrap_or_else(|e| e.into_inner()).take(slots, capacity);
     let (heap, first_slot) = match existing {
         Some(found) => found,
         None => {
-            let charge = stage43_charge(true)?;
+            if large {
+                if crate::residency::pressured() || crate::residency::physical_stock_paused() { return None; }
+                // A full bump cursor has no future use. Drop only pool
+                // references; placed resources retain their own heaps.
+                let old = {
+                    let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if p.active.iter().all(|(_,next)| *next + slots > capacity) {
+                        std::mem::take(&mut p.active)
+                    } else { Vec::new() }
+                };
+                drop(old);
+            }
+            let charge = stage43_charge(true, block_bytes)?;
             let desc = D3D12_HEAP_DESC {
-                SizeInBytes: CARD_BLOCK,
+                SizeInBytes: block_bytes,
                 Properties: D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_DEFAULT,
                     ..Default::default()
@@ -580,7 +643,7 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
             // (Its buffers are placed, and only a heap can be marked:
             // `VICTORY_RESIDENCY_PRIORITY`.)
             crate::host::keep_high(&host.device, &heap);
-            CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).install(heap.clone(), slots);
+            pool.lock().unwrap_or_else(|e| e.into_inner()).install(heap.clone(), slots, max_active);
             (heap, 0)
         }
     };
@@ -603,6 +666,7 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
         return None;
     }
     POOL_STATS[STAT_CARD_BUFFERS].fetch_add(1, Ordering::Relaxed);
+    if large { STAGE44_LARGE_PLACED.fetch_add(1, Ordering::Relaxed); }
     note_pool_progress();
     Some(b)
 }
@@ -620,6 +684,29 @@ fn trim_shared_pool(pressured: bool, critical: bool) {
 #[cfg(test)]
 mod stage43_tests {
     use super::*;
+    #[test]
+    fn stage44_card_classes_keep_budgets_and_sizes() {
+        assert_eq!(card_class(0,true),None);
+        assert_eq!(card_class(CARD_MAX,true),Some((false,CARD_BLOCK,CARD_SLOTS as u16,2)));
+        assert_eq!(card_class(CARD_MAX+1,false),None);
+        assert_eq!(card_class(LARGE_CARD_MAX,true),Some((true,LARGE_CARD_BLOCK,LARGE_CARD_SLOTS,1)));
+        assert_eq!(card_class(LARGE_CARD_MAX+1,true),None);
+        assert_eq!(stage43_limit(true,true,false,false), LARGE_CARD_BLOCK);
+    }
+    #[test]
+    fn stage44_reclaim_only_dead_unusable_heaps() {
+        let mut p = SharedPool::new();
+        for id in 1..=3 { p.blocks.push(SharedBlock::new(id,None)); }
+        p.blocks[0].ever_used.fill(u64::MAX);
+        p.blocks[1].ever_used.fill(u64::MAX);
+        p.blocks[1].live = 1;
+        let removed = p.trim_unusable(64);
+        assert_eq!(removed.len(),1);
+        assert_eq!(removed[0].id,1);
+        assert_eq!(p.blocks.len(),2);
+        assert!(p.blocks.iter().any(|b| b.id == 2));
+        assert!(p.blocks.iter().any(|b| b.id == 3));
+    }
     #[test]
     fn stage43_shared_heap_never_reuses_returned_offsets() {
         let mut block = SharedBlock::new(1, None);

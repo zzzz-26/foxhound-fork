@@ -5408,6 +5408,41 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+// Stage 43 measurements: shared WRITE_BACK is not faster with folded
+// hashing. Restrict automatic selection to positively identified upload
+// heaps only, never custom, unknown or GPU_UPLOAD heaps.
+fn stage44_upload_hash_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE44_UPLOAD_HASH_ONLY"))
+}
+fn hash_backing_eligible(props: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES, upload_only: bool) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    props.Type == D3D12_HEAP_TYPE_UPLOAD ||
+        (!upload_only && props.Type == D3D12_HEAP_TYPE_CUSTOM && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 &&
+        (props.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE ||
+         props.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK))
+}
+
+#[cfg(test)]
+#[test]
+fn stage44_hash_backing_distinguishes_upload_and_writeback() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let mut custom = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, ..Default::default() };
+    assert!(hash_backing_eligible(upload, true));
+    assert!(hash_backing_eligible(custom, false));
+    assert!(!hash_backing_eligible(custom, true));
+    custom.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+    assert!(hash_backing_eligible(custom, false));
+    assert!(!hash_backing_eligible(custom, true));
+    custom.MemoryPoolPreference = D3D12_MEMORY_POOL_L1;
+    assert!(!hash_backing_eligible(custom, true));
+    for kind in [D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_READBACK] {
+        assert!(!hash_backing_eligible(D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() }, true));
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -5428,9 +5463,7 @@ impl Shadow {
             let mut props = D3D12_HEAP_PROPERTIES::default();
             // SAFETY: live immutable resource and a sized output structure.
             let known = unsafe { self.buffer.GetHeapProperties(Some(&raw mut props), None) }.is_ok();
-            known && (props.Type == D3D12_HEAP_TYPE_UPLOAD ||
-                (props.Type == D3D12_HEAP_TYPE_CUSTOM && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 &&
-                (props.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK || props.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)))
+            known && hash_backing_eligible(props, stage44_upload_hash_only())
         })
     }
 

@@ -477,8 +477,9 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
+    let lazy = super::stage44_lazy_back();
+    let list: This = Box::into_raw(super::boxed_back(kind, std::ptr::null(), false, lazy)).cast_const().cast();
+    if !lazy { super::close(list); }
     list
 }
 
