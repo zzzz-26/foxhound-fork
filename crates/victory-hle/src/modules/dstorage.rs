@@ -27,7 +27,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
 
@@ -1339,6 +1339,7 @@ impl Lanes {
                 tracing::info!(publications,contiguous,scattered,scratch_mib_avoided=avoided>>20,
                     "stage52 direct staged publication (cumulative)");
             }
+            stage54_decode_cache::log();
             log_references(started);
             self.done = Default::default();
             self.bcpack = Default::default();
@@ -1492,6 +1493,113 @@ fn stage52_direct_scatter() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE52_DIRECT_SCATTER").is_some_and(|v|v=="1"))
 }
+// Bounded, exact-input cache for the final decode of small staged file
+// requests. No file identity or destination mapping is trusted as a proof:
+// always read the current input and compare its bytes, even after a hash hit.
+// BCPack tables are immutable for the life of the process.
+mod stage54_decode_cache {
+    use super::*;
+    const SHARDS: usize = 8;
+    const PER_SHARD: usize = 1 << 20;
+    const MAX_PIECE: usize = 128 << 10;
+    const MAX_ENTRIES: usize = 64;
+    // eligible lookups, hits, missed/busy, inserts, evictions, decoded bytes
+    // avoided, lookup ns, and insertion ns.
+    static STATS: [AtomicU64; 8] = [const {AtomicU64::new(0)};8];
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Key { hash: [u8;32], bc: u8, len: usize }
+    struct Entry { key: Key, source: Vec<u8>, output: Arc<Vec<u8>>, charge: usize }
+    #[derive(Default)]
+    struct Cache { entries: VecDeque<Entry>, bytes: usize }
+    static CACHE: [Mutex<Cache>;SHARDS] = [const {Mutex::new(Cache { entries: VecDeque::new(), bytes:0 })};SHARDS];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE54_DECODE_CACHE").is_some_and(|v|v=="1"))
+    }
+    fn eligible(source: usize, len: usize) -> bool {
+        source != 0 && len != 0 && source.checked_add(len).is_some_and(|n|n<=MAX_PIECE)
+    }
+    fn key(bc: u8, source: &[u8], len: usize) -> Key {
+        Key { hash: *blake3::hash(source).as_bytes(), bc, len }
+    }
+    fn shard(key: Key) -> usize { usize::from(key.hash[0]) % SHARDS }
+    impl Cache {
+        fn get(&mut self, key: Key, source: &[u8]) -> Option<Arc<Vec<u8>>> {
+            let at=self.entries.iter().position(|e|e.key==key && e.source.as_slice()==source)?;
+            let entry=self.entries.remove(at)?;
+            let result=Arc::clone(&entry.output);
+            self.entries.push_back(entry);
+            Some(result)
+        }
+        fn insert(&mut self, key: Key, source: &[u8], output: Arc<Vec<u8>>) -> usize {
+            if self.entries.iter().any(|e|e.key==key && e.source.as_slice()==source) { return 0; }
+            let source=source.to_vec();
+            // Count real Vec capacities and a conservative metadata allowance.
+            let charge=source.capacity().saturating_add(output.capacity()).saturating_add(128);
+            if charge>PER_SHARD { return 0; }
+            let mut evicted=0;
+            while self.bytes+charge>PER_SHARD || self.entries.len()>=MAX_ENTRIES {
+                let Some(old)=self.entries.pop_front() else {break};
+                self.bytes-=old.charge;
+                evicted+=1;
+            }
+            self.bytes+=charge;
+            self.entries.push_back(Entry{key,source,output,charge});
+            evicted
+        }
+    }
+    pub(super) fn lookup(bc: u8, source: &[u8], len: usize) -> Option<(Key,Option<Arc<Vec<u8>>>)> {
+        if !on() || !eligible(source.len(),len) {return None;}
+        let began=std::time::Instant::now();
+        let key=key(bc,source,len);
+        let hit=CACHE[shard(key)].try_lock().ok().and_then(|mut c|c.get(key,source));
+        STATS[0].fetch_add(1,Ordering::Relaxed);
+        STATS[if hit.is_some(){1}else{2}].fetch_add(1,Ordering::Relaxed);
+        if let Some(bytes)=&hit {STATS[5].fetch_add(bytes.len() as u64,Ordering::Relaxed);}
+        STATS[6].fetch_add(began.elapsed().as_nanos() as u64,Ordering::Relaxed);
+        Some((key,hit))
+    }
+    pub(super) fn remember(key:Key,source:&[u8],output:Arc<Vec<u8>>) {
+        let began=std::time::Instant::now();
+        if let Ok(mut c)=CACHE[shard(key)].try_lock() {
+            let evicted=c.insert(key,source,output);
+            STATS[3].fetch_add(1,Ordering::Relaxed);
+            STATS[4].fetch_add(evicted as u64,Ordering::Relaxed);
+        }
+        STATS[7].fetch_add(began.elapsed().as_nanos() as u64,Ordering::Relaxed);
+    }
+    pub(super) fn log() {
+        if !on(){return;}
+        let [lookups,hits,misses,inserts,evicted,bytes,lookup_ns,insert_ns]=STATS.each_ref().map(|v|v.load(Ordering::Relaxed));
+        tracing::info!(lookups,hits,misses,insert_attempts=inserts,evicted,decoded_mib_avoided=bytes>>20,
+            lookup_ms=lookup_ns/1_000_000,insert_ms=insert_ns/1_000_000,
+            "stage54 exact staged decode cache (cumulative)");
+    }
+    #[cfg(test)]
+    pub(super) fn hits() -> u64 { STATS[1].load(Ordering::Relaxed) }
+    #[cfg(test)]
+    #[test]
+    fn stage54_decode_cache_exact_input_and_bounded() {
+        let mut c=Cache::default();
+        let k=key(7,b"source",64);
+        let bytes=Arc::new(vec![9;64]);
+        c.insert(k,b"source",Arc::clone(&bytes));
+        assert_eq!(c.get(k,b"source").unwrap().as_slice(),bytes.as_slice());
+        assert!(c.get(k,b"Source").is_none()); // simulated digest collision
+        assert!(c.get(key(6,b"source",64),b"source").is_none());
+        assert!(c.get(key(7,b"source",65),b"source").is_none());
+        for i in 0u16..1000 {
+            let source=i.to_le_bytes();
+            c.insert(key(7,&source,65536),&source,Arc::new(vec![i as u8;65536]));
+            assert!(c.bytes<=PER_SHARD && c.entries.len()<=MAX_ENTRIES);
+        }
+        assert!(c.get(k,b"source").is_none());
+        assert!(!eligible(1<<20,64));
+        assert!(eligible(32768,65536));
+    }
+}
+
 // Page publications, contiguous, scattered, redundant scratch bytes avoided.
 static STAGE52_SCATTER: [AtomicU64;4] = [const {AtomicU64::new(0)};4];
 
@@ -2060,9 +2168,25 @@ fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -
         }
     };
     if let Some(began)=stage_began {
-        let mut decoded=vec![0;size];
-        let written=decode(&mut decoded)?;
-        stage51_publish(request,size,&decoded[..written],began)?;
+        match stage54_decode_cache::lookup(bc,&source,size) {
+            Some((_,Some(decoded))) => {
+                if bc==0 {short_output(request,decoded.len(),size);}
+                stage51_publish(request,size,&decoded,began)?;
+            }
+            Some((key,None)) => {
+                let mut decoded=vec![0;size];
+                let written=decode(&mut decoded)?;
+                decoded.truncate(written);
+                let decoded=Arc::new(decoded);
+                stage54_decode_cache::remember(key,&source,Arc::clone(&decoded));
+                stage51_publish(request,size,&decoded,began)?;
+            }
+            None => {
+                let mut decoded=vec![0;size];
+                let written=decode(&mut decoded)?;
+                stage51_publish(request,size,&decoded[..written],began)?;
+            }
+        }
     } else {
         into_destination(request,size,decode)?;
     }
@@ -3671,6 +3795,39 @@ mod tests {
             assert!(avoided>=2*plain.len() as u64+10);
             println!("STAGE52_STREAM,publications={pubs},contiguous={contiguous},scattered={scattered},scratch_bytes_avoided={avoided}");
         }
+    }
+
+    #[test]
+    fn stage54_cached_zlib_republishes_and_preserves_tails() {
+        use crate::modules::xmem;
+        assert!(stage54_decode_cache::on(), "set VICTORY_STAGE54_DECODE_CACHE=1");
+        let plain=pattern(PAGE/2);
+        let packed=compress_zlib(&plain);
+        let (_dir,file)=file_with(&packed);
+        let mut page=0usize;
+        let mut count=1usize;
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0,&mut count,&mut page),1);
+        let mapped=xmem::XMemVirtualAlloc(std::ptr::null_mut(),PAGE,0x2000|0x2040_0000,0,0x04);
+        assert!(!mapped.is_null());
+        let mut r=request(PAGE_DESTINATION|ZLIB,(&mut page as *mut usize).cast(),plain.len()+10,file,0,packed.len());
+        r.page_offset=50;
+        assert!(stage51_page_stage(&r));
+        let before=stage54_decode_cache::hits();
+        for fill in [0x5au8,0xa5u8] {
+            assert_eq!(xmem::XMemMapPhysicalPages(mapped,1,&page),mapped);
+            unsafe {mapped.cast::<u8>().write_bytes(fill,PAGE);}
+            assert_eq!(xmem::XMemMapPhysicalPages(mapped,1,std::ptr::null()),mapped);
+            assert_eq!(execute(&r),Ok(()));
+            assert_eq!(xmem::XMemMapPhysicalPages(mapped,1,&page),mapped);
+            let seen=unsafe {std::slice::from_raw_parts(mapped.cast::<u8>(),PAGE)};
+            assert_eq!(&seen[50..50+plain.len()],plain.as_slice());
+            assert!(seen[..50].iter().all(|&b|b==fill));
+            assert!(seen[50+plain.len()..].iter().all(|&b|b==fill));
+            assert_eq!(xmem::XMemMapPhysicalPages(mapped,1,std::ptr::null()),mapped);
+        }
+        assert_eq!(xmem::XMemFreePhysicalPages(1,&page),1);
+        assert_eq!(stage54_decode_cache::hits(),before+1);
+        stage54_decode_cache::log();
     }
 
     #[test]

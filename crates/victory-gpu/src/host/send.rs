@@ -145,6 +145,21 @@ fn send_capacity(size: u64, sized: bool) -> Option<u64> {
     if size <= STEP { size.checked_next_power_of_two() } else { size.div_ceil(STEP).checked_mul(STEP) }
 }
 
+// Large requests need contiguous backing, but do not need a power-of-two
+// resource size. Keep the small reuse classes; round large requests more
+// finely to reduce stranded upload memory and the size of later releases.
+fn stage54_tight_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE54_TIGHT_SEND"))
+}
+fn tight_capacity(size: u64, sized: bool) -> Option<u64> {
+    const MIB: u64 = 1 << 20;
+    if size <= 64*MIB { return send_capacity(size,sized); }
+    let step=if size <= 256*MIB { 16*MIB } else { 64*MIB };
+    size.div_ceil(step).checked_mul(step)
+}
+static STAGE54_TIGHT: [AtomicU64; 3] = [const {AtomicU64::new(0)};3];
+
 // Requested/assigned bytes and allocation/cache reuse counts. Live capacity
 // includes both in-flight immutable sends and completed cached sends.
 use std::sync::atomic::AtomicU64;
@@ -168,7 +183,8 @@ fn take_spare(size: u64, max: u64) -> Option<Memory> {
 fn memory(host: &Host, needed: u64) -> Option<Memory> {
     let mut phase = crate::timeline::span("send: capacity and pressure");
     let on = sized();
-    let capacity = send_capacity(needed, on)?;
+    let original = send_capacity(needed, on)?;
+    let capacity = if stage54_tight_send() { tight_capacity(needed,on)? } else { original };
     // Under pressure, prefer an already-committed large buffer to a new
     // allocation. Otherwise keep large classes available for large sends.
     let max = if !on || crate::residency::pressured() { u64::MAX } else { capacity.saturating_mul(2) };
@@ -196,6 +212,11 @@ fn memory(host: &Host, needed: u64) -> Option<Memory> {
     name(&buffer, || "bytes a submission sends up".into());
     // SAFETY: a live upload/card buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if stage54_tight_send() && capacity < original {
+        STAGE54_TIGHT[0].fetch_add(1,Ordering::Relaxed);
+        STAGE54_TIGHT[1].fetch_add(original-capacity,Ordering::Relaxed);
+        STAGE54_TIGHT[2].fetch_max(original-capacity,Ordering::Relaxed);
+    }
     if on {
         let live = SEND_LIVE.fetch_add(capacity, Ordering::Relaxed) + capacity;
         SEND_PEAK.fetch_max(live, Ordering::Relaxed);
@@ -210,6 +231,11 @@ pub(super) fn log_sized(frames: f64) {
         assigned_mib_per_frame = assigned as f64 / frames / (1 << 20) as f64,
         made, hits, live_mib = SEND_LIVE.load(Ordering::Relaxed) >> 20,
         peak_mib = SEND_PEAK.load(Ordering::Relaxed) >> 20, "stage7 submission send storage");
+    if stage54_tight_send() {
+        let [allocations,avoided,max_avoided]=STAGE54_TIGHT.each_ref().map(|v|v.load(Ordering::Relaxed));
+        tracing::info!(allocations,capacity_mib_avoided=avoided>>20,max_mib_avoided=max_avoided>>20,
+            "stage54 tighter send allocation classes (cumulative, not resident bytes)");
+    }
 }
 
 /// The submission has run.
@@ -244,6 +270,10 @@ pub(super) fn trim_adaptive() {
         let mut dead = Vec::new();
         let mut bytes = 0u64;
         while total > target && bytes < batch && spare.first().is_some_and(|m| now.saturating_sub(m.returned_ms) >= age) {
+            // The first completed buffer is indivisible. Do not add another
+            // buffer that would overshoot the periodic trim byte budget.
+            if crate::idle_release::incremental() && !dead.is_empty()
+                && bytes.saturating_add(spare[0].size) > batch { break; }
             let m = spare.remove(0);
             total -= m.size;
             bytes += m.size;
@@ -257,7 +287,12 @@ pub(super) fn trim_adaptive() {
         tracing::info!(released_mib = bytes >> 20, remaining_mib = remaining >> 20,
             released_total_mib = total >> 20, target_mib = target >> 20, "stage8 adaptive send cache");
     }
-    drop(dead);
+    if crate::idle_release::incremental() {
+        for buffer in dead {
+            let size=buffer.size;
+            crate::idle_release::release_single(buffer,size);
+        }
+    } else { crate::idle_release::release(dead, bytes); }
 }
 
 pub(super) fn give_back(mut memory: Memory) {
@@ -302,7 +337,7 @@ pub(super) fn trim_spare() {
     };
     let bytes = dead.iter().map(|m| m.size).sum::<u64>();
     if bytes != 0 { tracing::info!(mib = bytes >> 20, "unused submission send buffers released under pressure"); }
-    drop(dead);
+    crate::idle_release::release(dead, bytes);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -652,6 +687,21 @@ mod tests {
         assert_eq!(send_capacity(256 * MIB, false), Some(256 * MIB));
         assert_eq!(send_capacity(257 * MIB, false), Some(512 * MIB));
         assert_eq!(send_capacity(1025 * MIB, false), Some(1280 * MIB));
+    }
+
+    #[test]
+    fn stage54_tight_send_capacity() {
+        const MIB:u64=1<<20;
+        use super::tight_capacity;
+        for i in 0..2048u64 {
+            let bytes=i*MIB+1;
+            let tight=tight_capacity(bytes,true).unwrap();
+            assert!(tight>=bytes && tight<=send_capacity(bytes,true).unwrap());
+            assert_eq!(tight%(64<<10),0);
+        }
+        assert_eq!(tight_capacity(257*MIB,true),Some(320*MIB));
+        assert_eq!(tight_capacity(65*MIB,true),Some(80*MIB));
+        assert_eq!(tight_capacity(u64::MAX,true),None);
     }
 
     #[test]

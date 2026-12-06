@@ -286,6 +286,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    // Stage55: device-local feed, not a CPU mapping. The bias preserves the
+    // logical bounds of nested registered buffers sharing one native resource.
+    fed_bias: Option<u64>,
+    fed_root: bool,
     /// With [`windows_tiled`], of a one-sided window: `buffer` is a reserved
     /// buffer, `data` is null, and its pages get tiles as they are filled
     /// ([`Shadow::ensure_page`], [`Shadow::cpu_at`]).
@@ -1422,7 +1426,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| !s.in_place() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -1501,7 +1505,7 @@ pub(crate) fn watched_lengths() -> Vec<String> {
     all.extend(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned());
     // (A tiled window has no one mapping; its first 128 bytes lie in its
     // first page, read through it below.)
-    all.retain(|s| lengths.contains(&s.len) && s.place.is_none() && (!s.data.is_null() || s.tiled.is_some()));
+    all.retain(|s| lengths.contains(&s.len) && !s.in_place() && (!s.data.is_null() || s.tiled.is_some()));
     all.sort_by_key(|s| s.start);
     all.dedup_by_key(|s| s.start);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -2649,7 +2653,8 @@ pub(crate) fn trim_snapshot_pool() {
     let cap = snapshot_pool_cap();
     let count = if cap == 0 { 0 } else { snapshots_kept() };
     let gone = POOL.lock().unwrap_or_else(|e| e.into_inner()).keep_largest(count, cap as u64);
-    drop(gone);
+    let bytes = gone.iter().map(|v| v.capacity() as u64).sum();
+    crate::idle_release::release(gone, bytes);
 }
 
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
@@ -2672,7 +2677,8 @@ pub(crate) fn trim_idle_snapshots() {
     let pressure = crate::residency::pressured();
     let gone = POOL.try_lock().ok().map(|mut pool|
         pool.trim(crate::host::coarse_ms(), pressure, if pressure { 0 } else { 2 }));
-    drop(gone);
+    let bytes = gone.as_ref().map_or(0, |v| v.iter().map(|v| v.capacity() as u64).sum());
+    crate::idle_release::release(gone, bytes);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -4777,6 +4783,13 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if self.fed_bias.is_some() {
+            if self.fed_root {
+                CARD_BYTES[0].fetch_sub(self.len,Ordering::Relaxed);
+                LIVE[0].fetch_sub(1,Ordering::Relaxed); LIVE[1].fetch_sub(self.len,Ordering::Relaxed);
+            }
+            return;
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -5560,7 +5573,7 @@ impl Shadow {
     /// buffer. All Shadow constructors retain the immutable GPU address.
     pub(crate) fn root_resource_gpu(&self) -> u64 {
         if root_owner_on() {
-            self.gpu - self.place.as_ref().map_or(0, |(_, bias)| *bias)
+            self.gpu - self.fed_bias.unwrap_or_else(|| self.place.as_ref().map_or(0, |(_, bias)| *bias))
         } else {
             // SAFETY: the resource is alive with this shadow.
             unsafe { self.buffer.GetGPUVirtualAddress() }
@@ -5605,6 +5618,7 @@ impl Shadow {
     }
 
     pub(crate) fn asked_ahead(&self) -> bool {
+        if self.fed(){return false;}
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
@@ -5616,12 +5630,12 @@ impl Shadow {
 
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
-        self.place.is_some()
+        self.place.is_some() || self.fed_bias.is_some()
     }
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+        address - self.start + self.fed_bias.unwrap_or_else(|| self.place.as_ref().map_or(0, |place| place.1))
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -5642,9 +5656,34 @@ impl Shadow {
         shadow
     }
 
+    pub(crate) fn fed(&self)->bool {self.fed_bias.is_some()}
+
+    fn fed_root(start:u64,len:u64)->Option<Arc<Self>> {
+        // Use the existing local-memory admission and budget accounting.
+        let buffer=card_room_for(len)?;
+        let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+        let mut shadow=Self::new(buffer,std::ptr::null_mut(),gpu,start,len);
+        shadow.fed_bias=Some(0);shadow.fed_root=true;
+        *shadow.watched.get_mut()=NOT_WATCHED;
+        *shadow.written.get_mut()=true;
+        Some(Arc::new(shadow))
+    }
+
+    fn fed_view(owner:&Arc<Self>,start:u64,len:u64)->Arc<Self> {
+        if owner.span()==(start,len){return owner.clone();}
+        let bias=owner.offset(start);
+        let mut shadow=Self::new(owner.buffer.clone(),std::ptr::null_mut(),owner.gpu(start),start,len);
+        shadow.fed_bias=Some(bias); *shadow.watched.get_mut()=NOT_WATCHED;
+        *shadow.written.get_mut()=true;
+        // Logical aliases are not additional physical allocations.
+        LIVE[0].fetch_sub(1,Ordering::Relaxed);LIVE[1].fetch_sub(len,Ordering::Relaxed);
+        Arc::new(shadow)
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.fed(){ return; } // global owner retained for the run; feed is sent before the lists.
         self.touch_registered();
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
@@ -5713,6 +5752,8 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            fed_bias: None,
+            fed_root: false,
             tiled: None,
         }
     }
@@ -5752,6 +5793,12 @@ impl Shadow {
         Some((self.start>>16) as u32)
     }
     fn gpu_writes_inner(self:&Arc<Self>,list:&HostList,address:u64,len:u64) {
+        if self.fed(){
+            let len=len.min(self.left(address));
+            crate::heapfeed::gpu_write(address,len);
+            list.note_unbacked_gpu_write(address,len);
+            return;
+        }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -5811,6 +5858,17 @@ impl Shadow {
             if addressed { self.gpu_writes_addressed(list, address, len); }
             else { self.gpu_writes(list, address, len); }
         };
+        if self.fed(){
+            // A read-only GPU protection is existing positive proof; do not
+            // treat the whole conservative UAV extent as a write where it is
+            // read-only. All remaining declared writes must be GPU-owned.
+            let len=len.min(self.left(address));
+            match gpu_writable_parts(address,len){
+                Some(parts)=>{for (a,b) in parts {write(a,b-a);}},
+                None=>write(address,len),
+            }
+            return;
+        }
         // Only copies in the card's memory with a twin to compare against: the
         // compare after the submission is the only place the guard looks. A
         // copy in PC memory is handed back by pieces nothing compares, so a
@@ -5869,7 +5927,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.in_place() {
             return;
         }
         if unwatched::candidate_size(self.len) && unwatched::enabled() {
@@ -5998,7 +6056,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.in_place() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -6211,7 +6269,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() {
+        if self.in_place() {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -6686,7 +6744,7 @@ impl Shadow {
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        if self.in_place() {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6738,7 +6796,7 @@ impl Shadow {
 
     /// [`Shadow::nothing_new`] using an already held [`crate::watch::JournalRead`].
     pub(crate) fn nothing_new_in(&self, j: &crate::watch::JournalRead, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.in_place() {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7246,6 +7304,7 @@ impl Shadow {
     /// and none if the page has no tile (it reads zeros); of any other copy
     /// inside its mapping. The caller keeps `offset` inside the copy.
     fn cpu_at(&self, offset: usize) -> Option<*mut u8> {
+        if self.fed(){crate::heapfeed::stop("unexpected CPU access to native feed backing",self.start+offset as u64,1);}
         let Some(tiled) = &self.tiled else {
             return Some(self.data.wrapping_add(offset));
         };
@@ -7417,6 +7476,7 @@ impl Shadow {
     /// `[at, at + n)` lies inside the copy, `to` holds `n` bytes, and the
     /// two do not overlap.
     unsafe fn read_copy(&self, at: usize, to: *mut u8, n: usize) {
+        if self.fed(){crate::heapfeed::stop("unexpected CPU copy from feed backing",self.start+at as u64,n as u64);}
         if self.tiled.is_none() {
             // SAFETY: the caller's.
             unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), to, n) };
@@ -7541,7 +7601,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        if from >= to || self.in_place() {
             return;
         }
         if unwatched::candidate_size(self.len) && unwatched::enabled() {
@@ -8281,7 +8341,7 @@ fn reclaim_registered() {
             checked += 1;
             last = Some(key);
             let Some(s) = entry.shadow.as_ref() else { refused[0]+=1; continue; };
-            if s.window || s.place.is_some() || s.mapped || s.changes_only.load(Ordering::Relaxed) {
+            if s.window || s.in_place() || s.mapped || s.changes_only.load(Ordering::Relaxed) {
                 refused[1]+=1; continue;
             }
             if s.written() || s.has_pending.load(Ordering::Acquire) { refused[2]+=1; continue; }
@@ -8376,7 +8436,9 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map=buffers();
+    if crate::heapfeed::overlaps(start,len) && crate::heapfeed::holding(start,len).is_none(){crate::heapfeed::stop("partially overlapping registered buffer",start,len);}
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -8387,7 +8449,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map=buffers();
+    if let Some(e)=map.get(&(start,resource)) && crate::heapfeed::candidate(start,e.end-start) && crate::heapfeed::overlaps(start,e.end-start){crate::heapfeed::stop("canonical root released",start,e.end-start);}
+    map.remove(&(start, resource));
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -8623,7 +8687,7 @@ fn root_owner_hit(address: u64, generation: OwnerGeneration) -> Option<Arc<Shado
 fn root_owner_remember(address: u64, generation: OwnerGeneration, shadow: &Arc<Shadow>) {
     // In-place resources have extra mapping-identity rules. Never cache
     // them here, nor remember a miss or an answer across a map mutation.
-    if shadow.place.is_some() || shadow.mapped || owner_generation() != generation { return; }
+    if shadow.in_place() || shadow.mapped || owner_generation() != generation { return; }
     ROOT_OWNERS.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.put(address, generation, shadow);
@@ -8666,12 +8730,16 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
         note_loose_ask(&shadow, address, end, true);
         return Some(shadow);
     }
-    let outside = || match bounded {
+    let outside = || {
+        if let Some(owner)=crate::heapfeed::holding(address,len){return Some(owner.clone());}
+        if crate::heapfeed::overlaps(address,len.max(1)){crate::heapfeed::stop("unregistered range crosses feed boundary",address,len);}
+        match bounded {
         Some((start, last)) => {
             BOUNDED_VIEWS.fetch_add(1, Ordering::Relaxed);
             loose(start, last, false, false)
         }
         None => loose(address, end, len <= 1, any),
+        }
     };
     {
         let map = buffers_read();
@@ -8707,6 +8775,33 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
         drop(map);
         return outside();
     };
+    // Try the outer graphics allocation before making any contained owner.
+    // Refuse before publication if any overlapping ordinary owner exists.
+    if crate::heapfeed::enabled() && !crate::heapfeed::active() {
+        let root=map.range(..=(key.0,usize::MAX)).filter(|(k,e)| e.end>=end && e.end>=map[&key].end
+            && crate::heapfeed::candidate(k.0,e.end-k.0)).map(|(k,e)|(*k,e.end)).next();
+        if let Some((root,last))=root {
+            let (loose,exact)=(LOOSE.try_read().ok(),EXACT.map.try_read().ok());
+            let clean=!map.iter().any(|(k,e)|k.0<last && root.0<e.end && e.shadow.is_some())
+                && loose.as_ref().is_some_and(|m|!m.iter().any(|(&(a,n),_)|a<last && root.0<a.saturating_add(n)))
+                && exact.as_ref().is_some_and(|m|!m.keys().any(|&(a,n)|a<last && root.0<a.saturating_add(n)));
+            if clean {
+                let _admitting=crate::heapfeed::Admitting::begin(root.0,last-root.0);
+                if let Some(owner)=Shadow::fed_root(root.0,last-root.0) {
+                    if crate::heapfeed::activate(owner.clone()){map.get_mut(&root)?.shadow=Some(owner);}
+                } else {crate::heapfeed::refuse("local backing budget");}
+            } else {crate::heapfeed::refuse("existing overlapping owner or registry busy");}
+        }
+    }
+    let extent=map[&key].end-key.0;
+    if let Some(owner)=crate::heapfeed::holding(key.0,extent){
+        let e=map.get_mut(&key)?;
+        if e.shadow.as_ref().is_some_and(|s|!s.fed()){crate::heapfeed::stop("ordinary owner overlaps feed",key.0,extent);}
+        let view=e.shadow.get_or_insert_with(||Shadow::fed_view(owner,key.0,extent)).clone();
+        if quick {remember(address,len,BUFFERS_CHANGED.load(Ordering::SeqCst),&view);}
+        return Some(view);
+    }
+    if crate::heapfeed::overlaps(key.0,extent){crate::heapfeed::stop("registered extent crosses feed boundary",key.0,extent);}
     if stage49_registered_alias() && map.get(&key).is_some_and(|e| e.shadow.is_none()) {
         let end=map.get(&key)?.end;
         // Only identical live registered extents. Preserve the exact root
@@ -8715,7 +8810,7 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
         if end <= 1u64<<32 && end.saturating_sub(key.0)>=64<<10 {
             let shared=map.range((key.0,0)..=(key.0,usize::MAX)).take(64).filter(|(k,e)| **k!=key && e.end==end)
                 .filter_map(|(_,e)|e.shadow.as_ref()).find(|s| s.start==key.0 && s.len==end-key.0
-                    && s.place.is_none() && !s.mapped && s.tiled.is_none()
+                    && !s.in_place() && !s.mapped && s.tiled.is_none()
                     && !s.changes_only.load(Ordering::Relaxed) && !s.words_kept.load(Ordering::Relaxed)
                     && (!wc_no_back() || s.card.is_none() || s.len<wc_no_back_min() || s.wc.load(Ordering::Relaxed)==1))
                 .cloned();
@@ -9464,6 +9559,7 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
         note(shadow);
         return Some(shadow.clone());
     }
+    if crate::heapfeed::overlaps(start,len){crate::heapfeed::stop("loose window would overlap feed",start,len);}
     note_overlap(&map, start, len);
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
@@ -9939,6 +10035,7 @@ impl ExactStore {
         // Fast path: concurrent read hits take only the shared lock.
         {
             let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+            if crate::heapfeed::overlaps(address,len){crate::heapfeed::stop("incompatible exact typed view",address,len);}
             assert!(!crate::port::stage52_overlaps(address,len), "stage52 canonical port: incompatible exact view; disable experiment");
             if let Some((shadow, last_frame)) = map.get(&(address, len)) {
                 last_frame.store(now_frame, Ordering::Relaxed);
@@ -9988,6 +10085,7 @@ impl ExactStore {
         let mut lost_race: Option<Arc<Shadow>> = None;
         let out = {
             let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+            if crate::heapfeed::overlaps(address,len){crate::heapfeed::stop("incompatible exact typed view",address,len);}
             assert!(!crate::port::stage52_overlaps(address,len), "stage52 canonical port: incompatible exact view; disable experiment");
             if let Some((existing, last_frame)) = map.get(&(address, len)) {
                 last_frame.store(now_frame, Ordering::Relaxed);

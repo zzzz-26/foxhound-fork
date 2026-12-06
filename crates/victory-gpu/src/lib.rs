@@ -19,6 +19,11 @@
 mod ahead;
 #[cfg(any(windows, test))]
 pub mod heapfeed_audit;
+#[cfg(windows)]
+mod heapfeed;
+/// Compatibility-layer writes that have completed (not a pre-write notice).
+#[cfg(windows)]
+pub fn stage55_layer_wrote(at: usize, len: usize) { heapfeed::written(at,len); }
 #[cfg(any(windows, test))]
 mod memory_admission;
 #[cfg(windows)]
@@ -87,6 +92,8 @@ pub mod replay;
 #[cfg(windows)]
 mod residency;
 mod idle_pool;
+#[cfg(windows)]
+mod idle_release;
 mod write_ranges;
 #[cfg(any(windows, test))]
 mod hot_ranges;

@@ -291,7 +291,8 @@ pub(super) fn trim() {
                 if trim_all || warm.ready.as_ref().is_some_and(|b| now.saturating_sub(b.used_ms) >= 2_000) { warm.ready.take() } else { None }
             };
             if old.is_some() { WARM_STATS[3].fetch_add(1, Ordering::Relaxed); }
-            drop(old);
+            let bytes = old.as_ref().map_or(0, |b| b.capacity);
+            crate::idle_release::release(old, bytes);
         }
     }
     for class in &ACTIVE {
@@ -301,7 +302,8 @@ pub(super) fn trim() {
                 block.take()
             } else { None }
         };
-        drop(old);
+        let bytes = old.as_ref().map_or(0, |b| b.capacity);
+        crate::idle_release::release(old, bytes);
     }
 }
 

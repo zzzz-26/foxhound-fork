@@ -430,7 +430,8 @@ pub(crate) fn trim_pool() {
         POOL_BYTES.store(bytes, Ordering::Relaxed);
         pool.drain(..count).collect::<Vec<_>>()
     };
-    drop(gone);
+    let bytes = gone.iter().map(|(bytes, _)| *bytes).sum();
+    crate::idle_release::release(gone, bytes);
 }
 
 /// The most buffers kept.

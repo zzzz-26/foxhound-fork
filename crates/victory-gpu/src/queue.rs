@@ -886,6 +886,8 @@ impl Written {
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
+        #[cfg(windows)]
+        crate::heapfeed::cpu_write(at as u64,bytes as u64);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
@@ -894,8 +896,9 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
             #[cfg(windows)]
+            crate::heapfeed::written(at as usize,bytes);
+            #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
-        }
     }
 }
 

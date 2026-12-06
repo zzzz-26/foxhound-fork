@@ -193,7 +193,8 @@ pub(super) fn trim_native() {
         std::mem::take(&mut *pool)
     };
     NATIVE_STATS[3].fetch_add(gone.len() as u64,Ordering::Relaxed);
-    drop(gone);
+    let bytes = gone.len() as u64 * CONSTANT_ARENA;
+    crate::idle_release::release(gone, bytes);
     if quarantine_on() {
         let cap = if crate::residency::commit_headroom() < 384 << 20 { 0 } else { 256 };
         let mut pending = NATIVE_PENDING.lock().unwrap_or_else(|e|e.into_inner());
@@ -578,6 +579,7 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
+        if crate::heapfeed::overlaps(dst as u64,len as u64) || crate::heapfeed::overlaps(src as u64,len as u64) {return false;}
         if !on() {
             return false;
         }
@@ -649,6 +651,7 @@ impl HostList {
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
+        if crate::heapfeed::overlaps(src as u64,len as u64){crate::heapfeed::cpu_read(src as u64,len as u64);return None;}
         if !on() {
             return None;
         }

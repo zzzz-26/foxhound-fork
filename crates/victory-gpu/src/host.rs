@@ -655,20 +655,31 @@ fn sweep() {
         #[cfg(feature = "diagnostics")]
         crate::book::check();
         crate::residency::refresh();
-        phase.next("sweep: trim idle upload pools");
+        phase.next("sweep: idle snapshots");
         crate::shadow::trim_idle_snapshots();
+        phase.next("sweep: adaptive send cache");
         send::trim_adaptive();
+        phase.next("sweep: upload heap blocks");
         upload_blocks::trim();
+        phase.next("sweep: pooled heap cursors");
         crate::pooled::stage43_trim();
+        phase.next("sweep: shared indirect arguments");
         stage45_trim_args();
         if crate::residency::pressured() {
+            phase.next("sweep: spare scratch chunks");
             trim_spare_chunks(if crate::residency::critical_commit() { 0 } else { spare_warm() });
+            phase.next("sweep: readback pool");
             crate::texback::trim_pool();
+            phase.next("sweep: snapshot capacity");
             crate::shadow::trim_snapshot_pool();
+            phase.next("sweep: native arenas");
             place::trim_native();
             if crate::residency::trim_speculative() {
+                phase.next("sweep: speculative send cache");
                 send::trim_spare();
+                phase.next("sweep: idle card steps");
                 card_steps::trim_idle();
+                phase.next("sweep: list uploads");
                 if place::ordered_on() { trim_list_uploads(); }
             }
         }
@@ -3485,7 +3496,7 @@ fn trim_spare_chunks(keep: u64) {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    crate::idle_release::release(freed, bytes);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -4761,7 +4772,8 @@ fn trim_list_uploads() {
             "stage14 released idle list uploads"
         );
     }
-    drop(dropped);
+    let bytes = dropped.iter().map(|u| u.size).sum();
+    crate::idle_release::release(dropped, bytes);
 }
 
 fn give_list_uploads(uploads: Vec<ListUpload>) {
@@ -5589,7 +5601,7 @@ fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).
-    crate::asked_for!("VICTORY_SUBMIT_SPLIT")
+    !crate::heapfeed::enabled() && crate::asked_for!("VICTORY_SUBMIT_SPLIT")
         && relay_exact()
         && relay_copy()
         && send::own()
@@ -7249,6 +7261,7 @@ fn late_line(frames: f64) {
     place::log_ordered();
     crate::shadow::stage35_ownership_log();
     crate::port::log(frames);
+    crate::heapfeed::log();
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -10786,6 +10799,7 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         place_preludes(&mut lists, preludes);
+        crate::heapfeed::flush(self);
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -14482,6 +14496,8 @@ impl Batch {
         if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
             crate::heap_marks::prep_wrote();
         }
+        crate::heapfeed::cpu_read(src as u64,len as u64);
+        crate::heapfeed::cpu_write(dst as u64,len as u64);
         crate::port::copied(dst, src, len);
         copy_mapped(dst as *mut u8, src as *const u8, len, true);
         // With the submission's one asking: the journal learns it.
@@ -15428,6 +15444,8 @@ impl Meter {
             }
             crate::pooled::stage43_log();
             stage45_args_log();
+            crate::idle_release::log();
+            crate::resource::stage53_scan_log();
             hash_coverage::line(frames);
             log_descriptor_dirty();
             phase_times::line();

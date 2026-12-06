@@ -35,7 +35,8 @@ fn state() -> &'static Audit { STATE.get_or_init(Audit::default) }
 pub fn material_ordering() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // Audit does not need to impose the title-specific production-feed wait.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE48_MATERIAL_ORDERING").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE48_MATERIAL_ORDERING").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_STAGE55_HEAP_FEED").is_some_and(|v| v == "1"))
 }
 pub(crate) fn hints_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -250,14 +251,22 @@ fn collect_runs(first: usize, last: usize, word: impl Fn(usize) -> u64) -> Optio
 
 pub fn written(address: usize, len: usize, event: Event) {
     if !on() { return; }
+    #[cfg(windows)]
+    crate::heapfeed::written(address,len);
     if hints_on() { hint(address, len); }
     if audit_counts() { SHARD.with(|&i| state().shard(i).announcement(address,len,event)); }
 }
 pub fn regions(named: &[Region]) {
+    #[cfg(windows)]
+    crate::heapfeed::regions(named);
     if on() && audit_counts() { state().totals().pending = named.iter().take(MAX_SPANS+1).map(|r| (r.from,r.to)).collect(); }
 }
-pub fn transient_pool(range: (usize,usize)) { if on() && audit_counts() { let mut t=state().totals(); if t.pending.len() <= MAX_SPANS { t.pending.push(range); } } }
-pub fn cards_own(ranges: &[(usize,usize)]) { if on() && audit_counts() { state().totals().pending_card = ranges.iter().take(MAX_SPANS+1).copied().collect(); } }
+pub fn transient_pool(range: (usize,usize)) {
+    #[cfg(windows)]
+    crate::heapfeed::transient(range); if on() && audit_counts() { let mut t=state().totals(); if t.pending.len() <= MAX_SPANS { t.pending.push(range); } } }
+pub fn cards_own(ranges: &[(usize,usize)]) {
+    #[cfg(windows)]
+    crate::heapfeed::cards_own(ranges); if on() && audit_counts() { state().totals().pending_card = ranges.iter().take(MAX_SPANS+1).copied().collect(); } }
 /// Existing journal writes, including layer writes and coarse guarded pages.
 pub(crate) fn observed(page: usize, parts: u16) {
     if on() && audit_counts() { SHARD.with(|&i| state().shard(i).observe(page,parts)); }

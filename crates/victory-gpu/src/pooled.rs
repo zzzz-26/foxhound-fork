@@ -88,16 +88,18 @@ pub(crate) fn stage43_trim() {
     trim_card_warm();
     let critical = crate::residency::critical_commit() || crate::residency::physical_critical();
     let pressure = crate::residency::pressured();
-    trim_shared_pool(pressure, critical);
+    trim_shared_pool(pressure, critical, true);
     if critical || crate::resource::over_budget() {
         // Placed card buffers own their heap references independently. No
         // live resource is evicted, and unused cursor tails are not reused.
         let old = std::mem::take(&mut CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).active);
-        drop(old);
+        let bytes = old.len() as u64 * CARD_BLOCK;
+        crate::idle_release::release(CardBumpPool { active: old }, bytes);
     }
     if critical || pressure || crate::resource::over_budget() {
         let old = std::mem::take(&mut LARGE_CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).active);
-        drop(old);
+        let bytes = old.len() as u64 * LARGE_CARD_BLOCK;
+        crate::idle_release::release(CardBumpPool { active: old }, bytes);
     }
 }
 pub(crate) fn stage43_log() {
@@ -471,7 +473,7 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
     // Empty blocks past the spares go back now and then.
     static ASKED: AtomicU64 = AtomicU64::new(0);
     if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
-        trim_shared_pool(crate::residency::pressured(), crate::residency::critical_commit());
+        trim_shared_pool(crate::residency::pressured(), crate::residency::critical_commit(), false);
     }
     let existing = {
         let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -770,14 +772,15 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
     Some(b)
 }
 
-fn trim_shared_pool(pressured: bool, critical: bool) {
+fn trim_shared_pool(pressured: bool, critical: bool, sweep: bool) {
     let max_spares = if pressured || critical { 0 } else { SHARED_SPARES_NORMAL };
     let now_ms = crate::host::now_ms();
     let dropped = SHARED_POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .trim(now_ms, max_spares);
-    drop(dropped);
+    let bytes = dropped.len() as u64 * SHARED_BLOCK;
+    if sweep { crate::idle_release::release(dropped, bytes); } else { drop(dropped); }
 }
 
 #[cfg(test)]

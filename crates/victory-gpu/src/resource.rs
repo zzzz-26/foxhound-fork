@@ -3097,6 +3097,49 @@ const STALE_CHECKS: usize = 1024;
 /// and their bytes.
 pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+// The texture table still protects resource lifetime. The cursor is an
+// address, not a borrowed pointer: never dereference it after unlocking.
+#[cfg(windows)]
+static STAGE53_SCAN: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+#[cfg(windows)]
+fn stage53_scan_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE53_TEXTURE_SCAN"))
+}
+#[cfg(windows)]
+fn stage53_scan_emergency(memory: Option<[u64;4]>) -> bool {
+    crate::residency::critical_commit() || crate::residency::physical_critical()
+        || memory.is_some_and(|[budget, used, ..]| budget != 0 && used >= budget)
+}
+#[cfg(any(windows,test))]
+fn stage53_scan_slice(all: &std::collections::BTreeSet<usize>, from: usize, limit: usize) -> (Vec<usize>,usize) {
+    let mut iter = all.range(from..).copied();
+    let picked = iter.by_ref().take(limit).collect();
+    (picked, iter.next().unwrap_or(0))
+}
+#[cfg(windows)]
+pub(crate) fn stage53_scan_log() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !stage53_scan_on() { return; }
+    let [batches, inspected, deferred, busy, full, pc_batches, pc_inspected] = STAGE53_SCAN.each_ref().map(|x| x.load(Relaxed));
+    tracing::info!(batches, inspected, deferred, busy, full, pc_batches, pc_inspected,
+        "stage53 rotating texture scan (cumulative; address visits, not unique textures)");
+}
+#[cfg(test)]
+#[test]
+fn stage53_scan_cursor_wraps_and_survives_removal() {
+    let mut all: std::collections::BTreeSet<usize> = (1..=9).collect();
+    let (a, next) = stage53_scan_slice(&all,0,3);
+    assert_eq!(a,vec![1,2,3]); assert_eq!(next,4);
+    all.remove(&4); all.insert(10);
+    let (b, next) = stage53_scan_slice(&all,next,3);
+    assert_eq!(b,vec![5,6,7]); assert_eq!(next,8);
+    let (c, next) = stage53_scan_slice(&all,next,3);
+    assert_eq!(c,vec![8,9,10]); assert_eq!(next,0);
+    assert_eq!(stage53_scan_slice(&all,0,3).0,a);
+    assert_eq!(stage53_scan_slice(&all,11,3),(vec![],0));
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -3128,6 +3171,7 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    let mut phase = crate::timeline::span("texture sweep: replaced copies");
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -3155,6 +3199,7 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    phase.next("texture sweep: select and rank candidates");
     let all = textures();
     // Drain a bounded amount of cold, reconstructible textures in the
     // marked heaps before the ordinary age-based sweep. Snapshot the block
@@ -3162,6 +3207,24 @@ pub(crate) fn let_go_idle() {
     const DRAIN_IDLE_MS: u64 = 5_000;
     const DRAIN_BYTES: u64 = 64 << 20;
     let draining = crate::pool::draining_blocks();
+    // Full sweeps remain available for critical commit/physical pressure,
+    // actual over-budget conditions and explicit relocation/draining.
+    static STAGE53_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    const STAGE53_PART: usize = 8192;
+    let bounded = stage53_scan_on() && !stage53_scan_emergency(memory)
+        && draining.is_empty() && !crate::pool::relocate_enabled()
+        && !std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole");
+    let scan = if bounded {
+        let (scan, next) = stage53_scan_slice(&all, STAGE53_FROM.load(Relaxed), STAGE53_PART);
+        STAGE53_FROM.store(next, Relaxed);
+        STAGE53_SCAN[0].fetch_add(1, Relaxed);
+        STAGE53_SCAN[1].fetch_add(scan.len() as u64, Relaxed);
+        STAGE53_SCAN[2].fetch_add(all.len().saturating_sub(scan.len()) as u64, Relaxed);
+        scan
+    } else {
+        if stage53_scan_on() { STAGE53_SCAN[4].fetch_add(1, Relaxed); }
+        Vec::new()
+    };
     let mut drain_candidates = Vec::new();
     if !draining.is_empty() {
         for &at in all.iter() {
@@ -3189,7 +3252,9 @@ pub(crate) fn let_go_idle() {
     let prefer_cold=stage50_texture_reuse();
     let rank_now=crate::host::now_ms().max(1);
     if most != u64::MAX {
-        for &at in all.iter() {
+        // Rank only the current address slice, retaining the same eligibility
+        // and cold-first ordering within it. Emergency uses the global rank.
+        for &at in all.iter().take(if bounded { 0 } else { usize::MAX }).chain(scan.iter()) {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -3220,14 +3285,17 @@ pub(crate) fn let_go_idle() {
     let mut stale_checks = 0usize;
     let gone_ms = textures_gone_ms();
     let began = std::time::Instant::now();
-    let regular = all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at));
+    let regular = all.range(from..).take(if bounded { 0 } else { part }).copied()
+        .chain(scan.iter().copied().take(if most == u64::MAX { usize::MAX } else { 0 }))
+        .chain(by_age.iter().map(|&(_, at)| at));
     let local_only = most != u64::MAX;
+    phase.next("texture sweep: validate and retire");
     for (at, drain) in drain_candidates.into_iter().map(|(_, at)| (at, true)).chain(regular.map(|at| (at, false))) {
         if drain && drain_bytes >= DRAIN_BYTES { continue; }
         if !drain && bytes >= most { break; }
         let idle_ms = if drain { DRAIN_IDLE_MS } else { idle_ms };
         if !drain { looked += 1; }
-        if !drain && part == PART {
+        if !bounded && !drain && part == PART {
             FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
         }
         // SAFETY: a texture leaves the table before it is freed, under the
@@ -3258,7 +3326,16 @@ pub(crate) fn let_go_idle() {
             continue;
         }
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let mut made = if bounded {
+                match r.host.made.try_lock() {
+                    Ok(made) => made,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        STAGE53_SCAN[3].fetch_add(1, Relaxed);
+                        continue;
+                    }
+                }
+            } else { r.host.made.lock().unwrap_or_else(|e| e.into_inner()) };
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 (!local_only || !in_pc_heap(&host.texture))
                     && crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
@@ -3319,7 +3396,9 @@ pub(crate) fn let_go_idle() {
     if drain_count != 0 {
         tracing::info!(textures = drain_count, logical_kib = drain_bytes >> 10, "stage7 texture drain cold retirements");
     }
+    phase.next("texture sweep: nonlocal promotion");
     back_to_card(&all, memory);
+    phase.next("texture sweep: nonlocal idle");
     let_go_pc_idle(&all);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -3593,6 +3672,12 @@ fn let_go_pc_idle(all: &std::collections::BTreeSet<usize>) {
     );
     let (mut went, mut bytes) = (0u64, 0u64);
     let mut gone: Vec<usize> = Vec::new();
+    let bounded = stage53_scan_on() && !stage53_scan_emergency(None);
+    let mut later = if bounded && list.len() > 8192 { list.split_off(8192) } else { Vec::new() };
+    if bounded {
+        STAGE53_SCAN[5].fetch_add(1, Relaxed);
+        STAGE53_SCAN[6].fetch_add(list.len() as u64, Relaxed);
+    }
     list.retain(|&at| {
         if !all.contains(&at) {
             return false;
@@ -3610,7 +3695,16 @@ fn let_go_pc_idle(all: &std::collections::BTreeSet<usize>) {
         {
             return true;
         }
-        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = if bounded {
+            match r.host.made.try_lock() {
+                Ok(made) => made,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    STAGE53_SCAN[3].fetch_add(1, Relaxed);
+                    return true;
+                }
+            }
+        } else { r.host.made.lock().unwrap_or_else(|e| e.into_inner()) };
         let Some((host, _)) = made.as_ref() else {
             return false;
         };
@@ -3640,7 +3734,10 @@ fn let_go_pc_idle(all: &std::collections::BTreeSet<usize>) {
     });
     let in_pc = {
         let mut all_in_pc = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner());
-        all_in_pc.extend(list);
+        // Uninspected entries first, then the surviving prefix. New entries
+        // added meanwhile keep their existing position in the live list.
+        later.extend(list);
+        all_in_pc.extend(later);
         all_in_pc.len()
     };
     pc_idle_said(&gone, bytes, in_pc);

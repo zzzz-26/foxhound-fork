@@ -1265,7 +1265,8 @@ extern "system" fn view_finished(vis: usize) -> u64 {
 /// without all of them the heap is not fed (its buffers have host copies
 /// of their own). Call before the title runs.
 pub fn heap_events(blake3_hex: &str, base: usize, size: usize) {
-    if std::env::var_os("VICTORY_STAGE47_HEAP_AUDIT").is_none_or(|v| v != "1") { return; }
+    if std::env::var_os("VICTORY_STAGE47_HEAP_AUDIT").is_none_or(|v| v != "1")
+        && std::env::var_os("VICTORY_STAGE55_HEAP_FEED").is_none_or(|v| v != "1") { return; }
     if !blake3_hex.eq_ignore_ascii_case(IMAGE_HASH) || size < 0xA94_3AB0 {
         tracing::warn!("stage47 heap audit: unsupported image; no hooks installed");
         return;
@@ -1340,5 +1341,5 @@ pub fn heap_events(blake3_hex: &str, base: usize, size: usize) {
         }
     }
     heapfeed::hooked();
-    tracing::info!("stage48 heap audit: all 17 hooks installed; ordinary refresh and ownership unchanged");
+    tracing::info!("heap events: all 17 hooks installed; stage55 feed still requires backing admission");
 }
