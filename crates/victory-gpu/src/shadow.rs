@@ -5781,21 +5781,21 @@ impl Shadow {
 
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         self.addressed_writes.store(2,Ordering::Relaxed);
-        self.gpu_writes_inner(list,address,len);
+        self.gpu_writes_inner(list,address,len,"explicit copy");
     }
     pub(crate) fn gpu_writes_addressed(self:&Arc<Self>,list:&HostList,address:u64,len:u64) {
         self.addressed_writes.fetch_max(1,Ordering::Relaxed);
-        self.gpu_writes_inner(list,address,len);
+        self.gpu_writes_inner(list,address,len,"addressed write");
     }
     pub(crate) fn addressed_dirty_base(&self) -> Option<u32> {
         if self.addressed_writes.load(Ordering::Acquire)!=1 || self.changes_only.load(Ordering::Relaxed)
             || crate::picked::on() || self.start.checked_add(self.len)? > (1u64<<37) { return None; }
         Some((self.start>>16) as u32)
     }
-    fn gpu_writes_inner(self:&Arc<Self>,list:&HostList,address:u64,len:u64) {
+    fn gpu_writes_inner(self:&Arc<Self>,list:&HostList,address:u64,len:u64,source:&'static str) {
         if self.fed(){
             let len=len.min(self.left(address));
-            crate::heapfeed::gpu_write(address,len);
+            crate::heapfeed::gpu_write(address,len,source);
             list.note_unbacked_gpu_write(address,len);
             return;
         }
@@ -5846,16 +5846,34 @@ impl Shadow {
     /// so do copies in place and those whose writes stay on the card, which
     /// keep nothing to compare.)
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        self.shader_writes_kind(list, address, len, false);
+        // Classify the original descriptor extent here, before any GPU-read-
+        // only subtraction. Only sized UAV declarations get this exception.
+        // Never infer a shorter actual descriptor from the backing or from
+        // the conservative write coverage reported after that subtraction.
+        if self.fed() && self.offset_in(address).is_some() && len<=self.left(address)
+            && crate::heapfeed::mixed_uav(address,len) {
+            self.addressed_writes.store(2,Ordering::Relaxed);
+            list.note_unbacked_gpu_write(address,len);
+            return;
+        }
+        self.shader_writes_kind(list, address, len, false, "sized UAV");
     }
 
     pub(crate) fn shader_writes_addressed(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        self.shader_writes_kind(list, address, len, true);
+        self.shader_writes_kind(list, address, len, true, "addressed shader write");
     }
 
-    fn shader_writes_kind(self: &Arc<Self>, list: &HostList, address: u64, len: u64, addressed: bool) {
+    pub(crate) fn shader_writes_root(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.shader_writes_kind(list, address, len, false, "root UAV");
+    }
+
+    fn shader_writes_kind(self: &Arc<Self>, list: &HostList, address: u64, len: u64, addressed: bool, source: &'static str) {
         let write = |address, len| {
-            if addressed { self.gpu_writes_addressed(list, address, len); }
+            if self.fed() {
+                if addressed { self.addressed_writes.fetch_max(1,Ordering::Relaxed); }
+                else { self.addressed_writes.store(2,Ordering::Relaxed); }
+                self.gpu_writes_inner(list,address,len,source);
+            } else if addressed { self.gpu_writes_addressed(list, address, len); }
             else { self.gpu_writes(list, address, len); }
         };
         if self.fed(){

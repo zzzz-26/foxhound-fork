@@ -78,7 +78,7 @@ use crate::descriptor::PrivateConstant;
 /// The landing tells the guards (`crate::watch::landing`), so a texture
 /// made from older bytes is made again. This is why stage 2 is its own.
 pub(super) fn stage() -> u32 {
-    if crate::heapfeed::enabled(){return 0;}
+    if crate::heapfeed::restrict_submission(){return 0;}
     static STAGE: OnceLock<u32> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
         Some("1") => 1,
@@ -200,12 +200,14 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
 }
 
 pub(super) fn forward_on() -> bool {
+    if crate::heapfeed::restrict_submission(){return false;}
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_FORWARD"))
 }
 static FORWARD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn range_forward_on() -> bool {
+    if crate::heapfeed::restrict_submission(){return false;}
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_RANGE_FORWARD"))
 }

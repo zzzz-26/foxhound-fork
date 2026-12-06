@@ -30,13 +30,23 @@ static HINTS: [AtomicU64; HINT_WORDS] = [const { AtomicU64::new(0) }; HINT_WORDS
 static PREVIOUS: [AtomicU64; HINT_WORDS] = [const { AtomicU64::new(0) }; HINT_WORDS];
 
 pub fn hooked() { ON.store(true, Ordering::Release); }
+/// Installed only after every exact-image announcement hook is validated.
+pub fn set_ownership_probe(probe:fn(u64,u64)->Option<Vec<(usize,usize)>>) {
+    #[cfg(windows)]
+    crate::heapfeed::set_ownership_probe(probe);
+    #[cfg(not(windows))]
+    let _=probe;
+}
 pub fn on() -> bool { ON.load(Ordering::Acquire) }
 fn state() -> &'static Audit { STATE.get_or_init(Audit::default) }
 pub fn material_ordering() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // Audit does not need to impose the title-specific production-feed wait.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE48_MATERIAL_ORDERING").is_some_and(|v| v == "1")
-        || std::env::var_os("VICTORY_STAGE55_HEAP_FEED").is_some_and(|v| v == "1"))
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE48_MATERIAL_ORDERING").is_some_and(|v| v == "1")) {return true;}
+    #[cfg(windows)]
+    {crate::heapfeed::restrict_submission()}
+    #[cfg(not(windows))]
+    {false}
 }
 pub(crate) fn hints_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

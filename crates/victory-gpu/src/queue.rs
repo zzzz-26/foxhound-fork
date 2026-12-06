@@ -899,6 +899,7 @@ impl Written {
             crate::heapfeed::written(at as usize,bytes);
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::WakeByAddressAll(at.cast());
+        }
     }
 }
 

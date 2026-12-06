@@ -1,4 +1,4 @@
-//! Adapted from Larp (GPL-3.0-or-later). Audit-only event capture; never publishes GPU data.
+//! Adapted from Larp (GPL-3.0-or-later). Announcement capture and optional canonical heap feed.
 //! The title's statements that a range of its graphics heap is written,
 //! heard for the heap as a card buffer (`victory_gpu::heapfeed_audit`):
 //! each detour turns its function's
@@ -218,6 +218,41 @@ extern "system" fn flipping() -> u64 {
         }
     }
     original()
+}
+
+/// Read the exact-build ownership globals without waiting for the first
+/// frame flip. Only accept a complete, stable snapshot of all GPU-only
+/// frame-heap buffers. The table's `cards` currently contains heap 4;
+/// heap 5 is CPU-produced in this build. The probe does not infer ownership
+/// from allocation size or shader access alone.
+fn early_card_ranges(start:u64,len:u64)->Option<Vec<(usize,usize)>> {
+    let (t,image)=TABLE.get()?; let f=&t.frame_heaps;
+    let end=start.checked_add(len)?;
+    let snapshot=||->Option<Vec<(usize,usize)>> {
+        let mut ranges=Vec::with_capacity(f.cards.len()*f.buffer_slots);
+        for &heap in &f.cards {
+            // SAFETY: exact image signature and globals checked at hook install.
+            let (count,size,current)=unsafe {
+                (global::<u32>(*image+f.counts+size_of::<u32>()*heap) as usize,
+                 global::<u32>(*image+f.sizes+size_of::<u32>()*heap) as usize,
+                 global::<usize>(*image+f.base+size_of::<u64>()*heap))
+            };
+            if count==0 || count>f.buffer_slots || size==0 || current==0{return None;}
+            let first=ranges.len();
+            for slot in 0..count {
+                let buffer=unsafe {global::<usize>(*image+f.buffers+f.buffer_stride*heap+size_of::<u64>()*slot)};
+                let last=buffer.checked_add(size)?;
+                if buffer==0 || (buffer as u64)<start || (last as u64)>end{return None;}
+                if ranges.iter().any(|&(a,b)|buffer<b && a<last){return None;}
+                ranges.push((buffer,last));
+            }
+            if !ranges[first..].iter().any(|&(a,_)|a==current){return None;}
+        }
+        (!ranges.is_empty()).then_some(ranges)
+    };
+    let first=snapshot()?;
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (snapshot()?==first).then_some(first)
 }
 
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the
@@ -1340,6 +1375,7 @@ pub fn heap_events(blake3_hex: &str, base: usize, size: usize) {
             }
         }
     }
+    heapfeed::set_ownership_probe(early_card_ranges);
     heapfeed::hooked();
-    tracing::info!("heap events: all 17 hooks installed; stage55 feed still requires backing admission");
+    tracing::info!("heap events: all 17 hooks installed; stage56 early ownership probe available");
 }

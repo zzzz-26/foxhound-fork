@@ -892,9 +892,11 @@ pub(crate) struct State {
         RootSlot,
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
-    /// Root UAVs bound as one-view tables in this list, likewise.
+    /// Root UAVs bound as one-view tables. The third key component is zero
+    /// for ordinary/unrestricted views, or the certified writable extent
+    /// for a fed root. Never reuse an unrestricted read-only view for writes.
     root_uav_slots: std::collections::HashMap<
-        (usize, u64),
+        (usize, u64, u64),
         RootSlot,
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
@@ -3174,16 +3176,30 @@ impl State {
             }
             Some(s)
         };
-        #[cfg(feature = "diagnostics")]
         let pipeline = self.pipeline;
+        // Only the unsized writable root path is eligible. Keep the real
+        // descriptor and declaration in agreement. For the direct-root mode
+        // D3D12 has no length, so refuse rather than pretend to bound it.
+        let feed_view = if writes && crate::heapfeed::root_bounds_on() {
+            address.filter(|&a| crate::heapfeed::overlaps(a,1)).map(|a| {
+                let s=find(a).unwrap_or_else(||crate::heapfeed::stop("root UAV backing unavailable",a,1));
+                if !s.fed() || !crate::pipeline::host::bounded_root_srvs() {
+                    crate::heapfeed::stop("writable feed root requires bounded descriptor table",a,1);
+                }
+                let bias=(s.gpu(a)-s.root_resource_gpu())&15;
+                let len=crate::heapfeed::bound_root_uav(a,s.left(a).min(limit),bias,pipeline);
+                (a,s,len)
+            })
+        } else {None};
+        let bounded_len=feed_view.as_ref().map(|(_,_,len)|*len);
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            let len = s.left(a).min(limit);
+            let len = bounded_len.unwrap_or_else(||s.left(a).min(limit));
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
                 crate::host::hash_producer(len, true);
-                s.shader_writes(list, a, len);
+                s.shader_writes_root(list, a, len);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -3214,14 +3230,15 @@ impl State {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), bounded_len.unwrap_or(0));
         let index = if let Some(&(index, ref shadow)) = self.root_uav_slots.get(&key) {
             if let Some((a, s)) = address.zip(shadow.as_ref()) {
                 ready(a, s);
             }
             index
         } else {
-            let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+            let shadow = if let Some((a,s,_))=feed_view {Some((a,s))}
+                else {address.and_then(|a| find(a).map(|s| (a, s)))};
             let Some(index) = host.dynamic(1).or_else(|| {
                 let _wait = crate::timeline::span("root: dynamic slot admission fence");
                 crate::host::settle_for_fence();
@@ -3240,7 +3257,7 @@ impl State {
                 // not on 16 bytes got a null view at first: the
                 // builder's counters are at such addresses.)
                 let bias = offset & 15;
-                host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                host.raw_uav_at(index, &s.buffer, offset - bias, bounded_len.unwrap_or_else(||s.left(*a).min(limit)) + bias);
                 ready(*a, s);
             } else {
                 host.null_raw_uav_at(index);
@@ -7531,6 +7548,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
                 crate::host::hash_producer(len, false);
+                if shadow.fed() && len>=128<<20 {
+                    crate::descriptor::host::stage59_log_uav(view,address,len);
+                }
+                // Ownership classification belongs to Shadow, not this
+                // descriptor-table call site.
                 shadow.shader_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]

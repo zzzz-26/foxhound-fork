@@ -44,6 +44,7 @@ pub(super) fn on() -> bool {
 }
 
 pub(super) fn ordered_on() -> bool {
+    if crate::heapfeed::restrict_submission(){return false;}
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_NATIVE"))
 }

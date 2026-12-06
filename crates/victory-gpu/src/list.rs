@@ -2031,7 +2031,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state("list call: copy_memory", this, |_, state| state.copied());
             return;
         }
-        if crate::heapfeed::enabled(){
+        if crate::heapfeed::restrict_submission(){
             list.defer_copy(dst as *mut u8,src as *const u8,len);return;
         }
         list.defer(move || {
