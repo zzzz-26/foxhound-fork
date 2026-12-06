@@ -1334,6 +1334,11 @@ impl Lanes {
                     publication_ms=publish/1_000_000,max_publication_us=max_publish/1000,
                     "stage51 staged page streaming (cumulative worker time)");
             }
+            if stage52_direct_scatter() {
+                let [publications,contiguous,scattered,avoided]=STAGE52_SCATTER.each_ref().map(|v|v.load(Ordering::Relaxed));
+                tracing::info!(publications,contiguous,scattered,scratch_mib_avoided=avoided>>20,
+                    "stage52 direct staged publication (cumulative)");
+            }
             log_references(started);
             self.done = Default::default();
             self.bcpack = Default::default();
@@ -1483,6 +1488,44 @@ fn stage51_page_stage(request: &Request) -> bool {
         && request.source_size <= 1<<20
         && request.intermediate_size <= 1<<20
 }
+fn stage52_direct_scatter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE52_DIRECT_SCATTER").is_some_and(|v|v=="1"))
+}
+// Page publications, contiguous, scattered, redundant scratch bytes avoided.
+static STAGE52_SCATTER: [AtomicU64;4] = [const {AtomicU64::new(0)};4];
+
+// The decoder already owns the finished bytes. For scattered destinations
+// do not allocate a second zeroed output buffer and copy into it before
+// write_physical. Keep the same page-list recheck, short-output and retry
+// semantics as into_destination/into_pages.
+fn stage52_publish_pages(request:&Request,len:usize,bytes:&[u8])->Result<(),HRESULT> {
+    debug_assert!(request.options & PAGE_DESTINATION != 0 && bytes.len()<=len);
+    let offset=(request.page_offset & 0xffff) as usize;
+    let list=request.destination.cast();
+    let mut pages=page_list(list,offset,len);
+    for _ in 0..3 {
+        let _span=victory_gpu::timeline::span("streaming: physical destination");
+        STAGE52_SCATTER[0].fetch_add(1,Ordering::Relaxed);
+        if let Some(mut window)=super::xmem::page_window(&pages,offset,len) {
+            window.bytes()[..bytes.len()].copy_from_slice(bytes);
+            super::xmem::pages_written(&pages,offset,len);
+            STAGE52_SCATTER[1].fetch_add(1,Ordering::Relaxed);
+        } else {
+            write_scattered(&pages,offset,len,bytes)?;
+            STAGE52_SCATTER[2].fetch_add(1,Ordering::Relaxed);
+            STAGE52_SCATTER[3].fetch_add(len as u64,Ordering::Relaxed);
+        }
+        let now=read_list(list,offset,len);
+        if now==pages || !super::xmem::pages_known(&now,offset,len) {break;}
+        tracing::warn!(list=format_args!("{list:p}"),offset,len,
+            first=pages.first(),first_now=now.first(),
+            "dstorage: a destination's page list changed during the write; written to its new pages too");
+        pages=now;
+    }
+    Ok(())
+}
+
 // Successful staged requests, output bytes, time preparing and publishing,
 // longest publication. Counts are cumulative, time is aggregate workers.
 static STAGE51_STAGE: [AtomicU64;5]=[const {AtomicU64::new(0)};5];
@@ -1492,9 +1535,13 @@ fn stage51_publish(request:&Request,len:usize,bytes:&[u8],started:std::time::Ins
     let span=victory_gpu::timeline::span("streaming: staged publication");
     // Preserve the original destination length and number of bytes written,
     // including a short zlib output, and re-evaluate changed page lists.
-    let result=into_destination(request,len,|out| {
-        out[..bytes.len()].copy_from_slice(bytes);Ok(bytes.len())
-    });
+    let result=if stage52_direct_scatter() {
+        stage52_publish_pages(request,len,bytes)
+    } else {
+        into_destination(request,len,|out| {
+            out[..bytes.len()].copy_from_slice(bytes);Ok(bytes.len())
+        })
+    };
     span.end();
     let ns=began.elapsed().as_nanos() as u64;
     STAGE51_STAGE[3].fetch_add(ns,Ordering::Relaxed);
@@ -1514,7 +1561,8 @@ fn staging_bytes(request: &Request) -> u64 {
     if stage51_page_stage(request) {
         // Input, intermediate (if any), decoded output plus worst-case
         // scatter scratch; the same scheduler still admits a large request alone.
-        u64::from(request.source_size)+u64::from(request.intermediate_size)+2*u64::from(request.destination_size)
+        u64::from(request.source_size)+u64::from(request.intermediate_size)
+            +if stage52_direct_scatter() {u64::from(request.destination_size)} else {2*u64::from(request.destination_size)}
     } else if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
@@ -2735,6 +2783,11 @@ fn into_pages(
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
+    write_scattered(pages,offset,len,&data[..n])
+}
+
+fn write_scattered(pages:&[usize],offset:usize,len:usize,data:&[u8])->Result<(),HRESULT> {
+    let n=data.len();
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
@@ -2743,12 +2796,12 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut written = super::xmem::write_physical(pages, offset, data);
     let mut tries = 0;
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+        written = super::xmem::write_physical(pages, offset, data);
     }
     if written {
         super::xmem::pages_written(pages, offset, n);
@@ -3610,6 +3663,14 @@ mod tests {
         let staged=STAGE51_STAGE[0].load(Ordering::Relaxed);
         println!("STAGE51_STREAM,staged={staged},verified_bytes={}",plain.len()*4);
         if std::env::var_os("VICTORY_STAGE51_PAGE_STAGE").is_some_and(|v|v=="1") {assert_eq!(staged,4);}
+        if stage52_direct_scatter() && std::env::var_os("VICTORY_STAGE51_PAGE_STAGE").is_some_and(|v|v=="1") {
+            let [pubs,contiguous,scattered,avoided]=STAGE52_SCATTER.each_ref().map(|v|v.load(Ordering::Relaxed));
+            assert_eq!(pubs,4);
+            assert_eq!(contiguous+scattered,4);
+            assert!(scattered>=2);
+            assert!(avoided>=2*plain.len() as u64+10);
+            println!("STAGE52_STREAM,publications={pubs},contiguous={contiguous},scattered={scattered},scratch_bytes_avoided={avoided}");
+        }
     }
 
     #[test]

@@ -5637,6 +5637,7 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
+        shadow.width=std::sync::OnceLock::from(placed.logical_width);
         shadow.place = Some((placed.heap, placed.bias));
         shadow
     }
@@ -8725,6 +8726,19 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
             }
         }
     }
+    // Hold both view-table readers through initial port admission. Do not
+    // wait for either while holding the registered table's writer.
+    let stage52_admission = map.get(&key).is_some_and(|e| e.shadow.is_none()
+        && crate::port::stage52_needs_admission(key.0, e.end-key.0));
+    let (loose_guard, exact_guard) = if stage52_admission {
+        (LOOSE.try_read().ok(), EXACT.map.try_read().ok())
+    } else { (None,None) };
+    let stage52_can_port = if stage52_admission {
+        let end=map.get(&key)?.end;
+        !map.iter().any(|(k,e)|*k!=key && k.0<end && key.0<e.end && e.shadow.is_some())
+            && loose_guard.as_ref().is_some_and(|loose| !loose.iter().any(|(&(a,n),_)|a<end && key.0<a.saturating_add(n)))
+            && exact_guard.as_ref().is_some_and(|exact| !exact.keys().any(|&(a,n)|a<end && key.0<a.saturating_add(n)))
+    } else {true};
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
@@ -8738,10 +8752,11 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
         let big = cards() && (size >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        if stage52_can_port && let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        drop((loose_guard, exact_guard));
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -9924,6 +9939,7 @@ impl ExactStore {
         // Fast path: concurrent read hits take only the shared lock.
         {
             let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+            assert!(!crate::port::stage52_overlaps(address,len), "stage52 canonical port: incompatible exact view; disable experiment");
             if let Some((shadow, last_frame)) = map.get(&(address, len)) {
                 last_frame.store(now_frame, Ordering::Relaxed);
                 shadow.used.store(crate::host::moment(), Ordering::Relaxed);
@@ -9972,6 +9988,7 @@ impl ExactStore {
         let mut lost_race: Option<Arc<Shadow>> = None;
         let out = {
             let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+            assert!(!crate::port::stage52_overlaps(address,len), "stage52 canonical port: incompatible exact view; disable experiment");
             if let Some((existing, last_frame)) = map.get(&(address, len)) {
                 last_frame.store(now_frame, Ordering::Relaxed);
                 existing.used.store(crate::host::moment(), Ordering::Relaxed);

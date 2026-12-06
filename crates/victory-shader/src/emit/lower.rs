@@ -508,6 +508,7 @@ struct Lower<'a> {
     stage35_sites: Vec<bool>,
     stage35_previous: Option<(usize, usize)>, // instruction and emitted block
     stage35_coalesce: bool,
+    stage52_read_regions: bool,
     stage35_meets: u32,
     stage35_candidates: u32,
     stage35_removed: u32,
@@ -779,21 +780,47 @@ pub(super) fn stage35_audit() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE35_SHADER_AUDIT").is_some_and(|v| v == "1"))
 }
 
-/// Classes: 0 = stop/unknown, 1 = plain read, 2 = existing full rendezvous.
-/// Only subsequent reads in a consecutive run ending at a rendezvous qualify.
-/// Never move a meet across a different instruction or an IR-block boundary.
+fn stage52_read_regions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE52_LDS_REGIONS").is_some_and(|v| v == "1"))
+}
+
+/// Classes: 0 = stop/unknown, 1 = plain read, 2 = existing full rendezvous,
+/// 3 = lane-local integer operation with no memory or EXEC effects.
+/// A read region must end in an existing full rendezvous: the next write
+/// cannot overtake a slow half-wave's last read. No cross-block motion.
 fn stage35_read_sites(classes: &[u8]) -> Vec<bool> {
     let mut result = vec![false; classes.len()];
     let mut i = 0;
     while i < classes.len() {
         if classes[i] != 1 { i += 1; continue; }
         let first = i;
-        while i < classes.len() && classes[i] == 1 { i += 1; }
+        while i < classes.len() && matches!(classes[i], 1 | 3) { i += 1; }
         if classes.get(i) == Some(&2) {
-            result[first + 1..i].fill(true);
+            for j in first + 1..i { result[j] = classes[j] == 1; }
         }
     }
     result
+}
+
+// Do not include scalar mask operations, DPP, SDWA, cross-lane reads,
+// guarded writes, special operands or even arbitrary VALU here. Each
+// permitted instruction emits only local integer work. The lowering also
+// requires that the emitted block did not change before carrying the proof.
+fn stage52_local_alu(inst: &Inst) -> bool {
+    let Fields::Valu(v) = &inst.fields else { return false; };
+    matches!(inst.name(), "v_mov_b32" | "v_and_b32" | "v_or_b32" | "v_xor_b32"
+        | "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" | "v_mul_lo_u32"
+        | "v_lshlrev_b32" | "v_lshrrev_b32" | "v_ashrrev_i32")
+        && v.dpp.is_none() && v.sdwa.is_none() && v.carry.is_none()
+        && v.abs == 0 && v.neg == 0 && v.neg_hi == 0 && !v.clamp && v.omod == 0
+        && v.opsel == 0 && v.opsel_hi == 0
+        && inst.writes.iter().all(|(r,_)| matches!(r, Reg::V(_)))
+        && v.src.iter().all(|op| match *op {
+            Operand::Vector { .. } | Operand::Literal(_) => true,
+            Operand::Const(c) => crate::resource::inline(c).is_some(),
+            _ => false,
+        })
 }
 
 /// Whether accesses outside a program's own shared memory are done as the console does them
@@ -2556,12 +2583,13 @@ impl<'a> Lower<'a> {
             lds_run: None,
             stage35_all: if split_lds && !half_meet && host_max_wave() == 32 && host_is_nvidia()
                 && matches!(&x.native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-                && super::group_sync() != 0 && lds_bounds() && (stage35_coalesce() || stage35_audit()) {
+                && super::group_sync() != 0 && lds_bounds() && (stage35_coalesce() || stage35_audit() || stage52_read_regions()) {
                 every_thread_blocks(x.st).unwrap_or_default()
             } else { Vec::new() },
             stage35_sites: Vec::new(),
             stage35_previous: None,
             stage35_coalesce: stage35_coalesce(),
+            stage52_read_regions: stage52_read_regions(),
             stage35_meets: 0,
             stage35_candidates: 0,
             stage35_removed: 0,
@@ -7251,6 +7279,11 @@ impl<'a> Lower<'a> {
             && (super::group_sync() == 2 || super::group_sync() == 1 && !self.fence_only.contains(&b)) {
             return 2;
         }
+        if self.stage52_read_regions && stage52_local_alu(inst)
+            && !self.x.res.restored_lanes.contains_key(&(b,i))
+            && !self.x.res.waterfall.compares.contains(&(b,i)) {
+            return 3;
+        }
         if !matches!(inst.fields, Fields::Ds { gds: false, .. })
             || self.lds_unordered.contains(&(b, i)) || self.lds_looped.contains(&(b, i))
             || self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b]) {
@@ -7268,7 +7301,8 @@ impl<'a> Lower<'a> {
         let offset = inst.machine.offset;
         let name = inst.name();
         let previous = self.stage35_previous.take();
-        let plain_read = !self.stage35_sites.is_empty() && self.stage35_class(b, i) == 1;
+        let class = if self.stage35_sites.is_empty() { 0 } else { self.stage35_class(b,i) };
+        let plain_read = class == 1;
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -7332,7 +7366,7 @@ impl<'a> Lower<'a> {
                     let candidate = plain_read && self.stage35_sites.get(i).copied().unwrap_or(false)
                         && previous.is_some_and(|(j, block)| j.checked_add(1) == Some(i) && block == self.cur);
                     if candidate { self.stage35_candidates += 1; }
-                    if candidate && self.stage35_coalesce {
+                    if candidate && (self.stage35_coalesce || self.stage52_read_regions) {
                         self.stage35_removed += 1;
                     } else {
                         self.meet();
@@ -7414,7 +7448,8 @@ impl<'a> Lower<'a> {
         if ordered && r.is_ok() {
             self.memory_fence();
         }
-        if plain_read && r.is_ok() && self.cur == read_block {
+        if r.is_ok() && self.cur == read_block && (plain_read || (class == 3
+            && previous.is_some_and(|(j,block)| j.checked_add(1)==Some(i) && block==self.cur))) {
             self.stage35_previous = Some((i, self.cur));
         }
         match r {
@@ -15366,6 +15401,7 @@ mod tests {
             let mut lower = super::Lower::new(&parts, &bad, None);
             lower.stage35_all = super::every_thread_blocks(&st).unwrap();
             lower.stage35_coalesce = coalesce;
+            lower.stage52_read_regions = false;
             lower.run(false).ok().expect("split LDS test must lower")
         };
         let control = emit(false);
@@ -15375,6 +15411,55 @@ mod tests {
         assert_eq!(control.stage35_lds, [1, 64, 5, 1, 0]);
         assert_eq!(optimized.stage35_lds, [1, 64, 4, 1, 1]);
         assert_eq!(optimized.group_barriers + 1, control.group_barriers);
+    }
+
+    #[test]
+    fn stage52_read_regions_across_local_integer_work() {
+        use super::stage35_read_sites as sites;
+        assert_eq!(sites(&[2,1,3,1,3,2]), [false,false,false,true,false,false]);
+        assert_eq!(sites(&[1,3,1,0,2]), [false;5]);
+        assert_eq!(sites(&[1,3,1]), [false;3]);
+        assert_eq!(sites(&[1,3,1,2,3,1,2]), [false,false,true,false,false,false,false]);
+    }
+
+    #[test]
+    fn stage52_lowering_across_lane_local_integer() {
+        let words = [
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xD834_0000, 0x0000_0001, // ds_write_b32 v1, v0
+            0xD8D8_0000, 0x0400_0001, // ds_read_b32 v4, v1
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0 (local integer work)
+            0xD8D8_0004, 0x0500_0001, // ds_read_b32 v5, v1 offset:4
+            0xD834_0000, 0x0000_0401,
+            0xD834_0004, 0x0000_0501,
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs, wave64: true, vgprs: 16, layout: vec![], used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15, threads: [64, 1, 1] }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let parts = Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0 };
+        let bad = std::collections::HashMap::new();
+        let was = super::TEST_HOST_WAVE.replace(Some(32));
+        let emit = |opt| {
+            let mut lower = super::Lower::new(&parts, &bad, None);
+            lower.stage35_all = super::every_thread_blocks(&st).unwrap();
+            lower.stage35_coalesce = true;
+            lower.stage52_read_regions = opt;
+            lower.run(false).ok().expect("split LDS test must lower")
+        };
+        let control = emit(false);
+        let optimized = emit(true);
+        super::TEST_HOST_WAVE.set(was);
+        assert_eq!(control.wave_size, Some(32));
+        assert_eq!(optimized.stage35_lds[4], control.stage35_lds[4]+1);
+        assert_eq!(optimized.group_barriers+1, control.group_barriers);
     }
 
     #[test]

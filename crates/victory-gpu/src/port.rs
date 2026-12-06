@@ -65,6 +65,24 @@ const LOW: u64 = 1 << 32;
 /// The most bytes of one region: its pages are locked into the PC's memory
 /// while the heap stands.
 const MOST: u64 = 512 << 20;
+// The measured hot registered graphics allocation. Do not port arbitrary
+// low-address windows in this experiment. Its base varies by launch.
+const HOT_HEAP: u64 = 174 << 20;
+pub(crate) fn stage52_canonical() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    on() && *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE52_CANONICAL_PORT"))
+}
+static STAGE52: [AtomicU64;4] = [const {AtomicU64::new(0)};4];
+fn stage52_initial(start:u64,len:u64,window:bool)->bool {
+    !window && len==HOT_HEAP && start.is_multiple_of(K64)
+        && start.checked_add(len).is_some_and(|end|end<=LOW)
+}
+// Check before creating the first owner; the registered table lock is held
+// by lookup. Use a nonblocking loose-table check there to avoid inversion.
+pub(crate) fn stage52_needs_admission(start:u64,len:u64)->bool {
+    stage52_canonical() && stage52_initial(start,len,false) && !touches(start as usize,len as usize)
+}
+
 
 /// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
 /// and windows of title memory in the title's 32-bit graphics memory, view
@@ -81,6 +99,9 @@ struct Region {
     start: u64,
     end: u64,
     heap: ID3D12Heap,
+    // One resource over the entire opened span, rather than independently
+    // placed alias resources. Old port mode retains its original behavior.
+    canonical: Option<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -113,8 +134,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
         return None;
     }
+    let canonical=stage52_canonical();
+    if canonical && !stage52_initial(start,len,window) && !touches(start as usize,len as usize) {
+        return None;
+    }
     let host = crate::host::host()?;
-    match place_in(&host.device, start, len) {
+    match place_in_mode(&host.device, start, len, canonical, !canonical || stage52_initial(start,len,window)) {
         Ok(placed) => {
             crate::inplace::counted(window, len);
             let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
@@ -141,14 +166,22 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// [`place_for`]'s work: the region holding the pages of `[start, start +
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
-pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+fn place_in_mode(device: &ID3D12Device, start: u64, len: u64, canonical:bool, allow_new:bool) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
-    let end = (start + len.max(1)).next_multiple_of(K64);
+    let end = start.checked_add(len.max(1)).and_then(|v|v.checked_next_multiple_of(K64))
+        .ok_or_else(||(3,"invalid region end".to_owned()))?;
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
         Some(i) => i,
         None => {
-            let region = open_region(device, at, end)?;
+            if canonical && regions.iter().any(|r| r.start<end && at<r.end) {
+                // A live region has GPU addresses already embedded in
+                // descriptors. Never construct a second overlapping owner.
+                drop(regions);
+                panic!("stage52 canonical port: a request crosses a live region; disable VICTORY_STAGE52_CANONICAL_PORT");
+            }
+            if !allow_new { return Err((3,"outside canonical graphics region".to_owned())); }
+            let region = open_region(device, at, end, canonical)?;
             regions.push(region);
             let n = regions.len() - 1;
             let r = &regions[n];
@@ -159,15 +192,26 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
         }
     };
     let region = &regions[i];
-    let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+    let (buffer,bias) = if let Some(buffer)=&region.canonical {
+        STAGE52[1].fetch_add(1,Ordering::Relaxed);
+        STAGE52[2].fetch_add(len,Ordering::Relaxed);
+        (buffer.clone(),start-region.start)
+    } else {
+        let buffer=crate::inplace::place(device,&region.heap,at-region.start,end-at)
+            .map_err(|e|(6,format!("no buffer placed in the region: {e}")))?;
+        (buffer,start-at)
+    };
+    // The logical end stays that of the old placed resource even though
+    // descriptors use absolute offsets in the canonical buffer.
+    let logical_width=bias.checked_add(len.max(1)).and_then(|v|v.checked_next_multiple_of(K64))
+        .ok_or_else(||(6,"invalid logical extent".to_owned()))?;
+    let gpu=unsafe{buffer.GetGPUVirtualAddress()}+bias;
+    Ok(Placed {buffer,heap:region.heap.clone(),gpu,bias,logical_width})
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
-fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+fn open_region(device: &ID3D12Device, at: u64, end: u64, canonical:bool) -> Result<Region, (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
@@ -177,8 +221,12 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
-    if bytes > MOST {
-        // Only what was asked for.
+    if bytes > MOST || canonical {
+        // Only what was asked for. Canonical mode never pins adjacent
+        // allocations just because they share a section.
+        if first>at || first.checked_add(bytes).is_none_or(|last|last<end) {
+            return Err((3,"section does not cover requested span".to_owned()));
+        }
         offset += at - first;
         (first, bytes) = (at, end - at);
     }
@@ -212,9 +260,21 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 view = format_args!("{view:#x}"),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
-            // shortcut: the view stays mapped for good (the heap holds its
-            // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            let shared=if canonical {
+                match crate::inplace::place(device,&heap,0,bytes) {
+                    Ok(buffer)=> {
+                        STAGE52[0].fetch_add(1,Ordering::Relaxed);
+                        STAGE52[3].fetch_add(bytes,Ordering::Relaxed);
+                        tracing::info!(start=format_args!("{first:#x}"),bytes,"stage52 canonical section-backed GPU resource opened (experimental zero-copy)");
+                        Some(buffer)
+                    }
+                    Err(e)=> { drop(heap);unmap();return Err((6,format!("canonical buffer refused: {e}"))); }
+                }
+            } else {None};
+            // As in the original port, the private section view stays
+            // mapped for the run. Do not unmap while a descriptor or list
+            // can still name the opened heap.
+            Ok(Region {start:first,end:first+bytes,heap,canonical:shared})
         }
         Err(e) => {
             unmap();
@@ -253,6 +313,12 @@ pub(crate) fn forget(at: usize, len: usize) {
         return;
     }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if stage52_canonical() && regions.iter().any(|r|r.canonical.is_some() && r.start<end && at<r.end) {
+        // The experiment has no generation-safe descriptor remap path yet.
+        // Fail closed rather than keep stale GPU virtual addresses live.
+        drop(regions);
+        panic!("stage52 canonical port: live graphics region remapped; disable VICTORY_STAGE52_CANONICAL_PORT");
+    }
     let before = regions.len();
     regions.retain(|r| r.end <= at || r.start >= end);
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
@@ -263,6 +329,12 @@ pub(crate) fn forget(at: usize, len: usize) {
 fn touches(at: usize, len: usize) -> bool {
     let hi = BOUNDS[1].load(Ordering::Relaxed);
     hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
+}
+
+pub(crate) fn stage52_overlaps(address:u64,len:u64)->bool {
+    stage52_canonical() && touches(address as usize,len as usize)
+        && REGIONS.lock().unwrap().iter().any(|r|r.canonical.is_some()
+            && r.start<address.saturating_add(len) && address<r.end)
 }
 
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
@@ -286,6 +358,10 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 pub(crate) fn log(frames: f64) {
     if !on() {
         return;
+    }
+    if stage52_canonical() {
+        let [owners,bindings,logical_bytes,section_bytes]=STAGE52.each_ref().map(|s|s.load(Ordering::Relaxed));
+        tracing::info!(owners,bindings,logical_bytes,section_bytes,"stage52 canonical port (cumulative, section-backed; not physical savings)");
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -335,9 +411,28 @@ mod tests {
     /// buffer in the stretch is placed in the same region.
     #[test]
     fn warp_a_stretch_of_a_reserved_section_is_used_in_place_through_a_view_of_ours() {
+        test_section(false);
+    }
+    #[test]
+    fn stage52_canonical_section_reuses_one_resource() {
+        test_section(true);
+    }
+    #[test]
+    fn stage52_canonical_port_scope() {
+        assert!(stage52_initial(0x18000000,HOT_HEAP,false));
+        assert!(!stage52_initial(0x18000000,HOT_HEAP,true));
+        assert!(!stage52_initial(0x18000001,HOT_HEAP,false));
+        assert!(!stage52_initial(0x18000000,4<<20,false));
+        assert!(!stage52_initial(LOW-K64,HOT_HEAP,false));
+    }
+    fn test_section(canonical:bool) {
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let device=if canonical && std::env::var_os("VICTORY_STAGE52_NATIVE_PORT_TEST").is_some_and(|v|v=="1") {
+            crate::host::host().map(|h|h.device.clone())
+        } else {crate::inplace::tests::warp()};
+        let Some(device)=device else { if canonical {println!("STAGE52_INCONCLUSIVE: no device");}return; };
         if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            if canonical {println!("STAGE52_INCONCLUSIVE: Device13 unavailable");}
             return;
         }
         const K: usize = 64 << 10;
@@ -369,8 +464,10 @@ mod tests {
             }
             let base = hole as u64;
             let (start, len) = (base + K as u64 + 0x40, 5 * K as u64);
-            let placed = place_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
-            assert_eq!(placed.bias, 0x40);
+            let whole=if canonical {Some(place_in_mode(&device,base,(8*K) as u64,true,true).unwrap_or_else(|e|panic!("canonical region: {e:?}")))} else {None};
+            let placed=place_in_mode(&device,start,len,canonical,!canonical).unwrap_or_else(|e|panic!("not placed: {e:?}"));
+            assert_eq!(placed.bias,if canonical {K as u64+0x40}else{0x40});
+            assert_eq!(placed.logical_width,if canonical {7*K as u64}else{6*K as u64});
             let mut rig = crate::inplace::Rig::new(&device).unwrap();
             for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
                 *b = (i * 7 + 3) as u8;
@@ -381,9 +478,18 @@ mod tests {
             assert!(std::slice::from_raw_parts((start + 3 * K as u64) as *const u8, 256).iter().all(|&b| b == 0x5a), "the card's write shows in the title's view");
             // Another buffer in the same stretch: the same region.
             let regions = REGIONS.lock().unwrap().len();
-            let second = place_in(&device, base + 6 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
-            assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
-            assert_eq!(second.bias, 0);
+            let second=place_in_mode(&device,base+6*K as u64,100,canonical,!canonical).unwrap_or_else(|e|panic!("not placed: {e:?}"));
+            assert_eq!(REGIONS.lock().unwrap().len(),regions,"one region for the stretch");
+            assert_eq!(second.bias,if canonical {6*K as u64}else{0});
+            if let Some(whole)=whole {
+                use windows::core::Interface;
+                assert_eq!(whole.buffer.as_raw(),placed.buffer.as_raw());
+                assert_eq!(whole.buffer.as_raw(),second.buffer.as_raw());
+                rig.store(&second.buffer,second.bias,&[0xa5;100]).unwrap();
+                assert_eq!(rig.fetch(&whole.buffer,6*K as u64,100).unwrap(),vec![0xa5;100]);
+                assert!(std::slice::from_raw_parts((base+6*K as u64) as *const u8,100).iter().all(|&b|b==0xa5));
+                println!("STAGE52_CANONICAL,resource_count=1,logical_bindings=3,verified_bytes={}",len+100);
+            }
             // The title's views may change under the heap.
             drop((placed, second));
             forget(base as usize, 8 * K);
