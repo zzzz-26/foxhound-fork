@@ -5666,7 +5666,7 @@ fn publish(handoff: Box<Handoff>) {
 static EVER_PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Waits until [`sender`] has sent every submission published so far.
-fn wait_sent() {
+pub(crate) fn wait_sent() {
     // A present out on its own thread goes first (`VICTORY_PRESENT_ASIDE`).
     present_aside::wait();
     // (Set by the thread that publishes, under the submission lock, which

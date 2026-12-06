@@ -30,12 +30,10 @@
 //!   (Another queue would need a fence between the two.)
 //! - A tile taken again is zeroed before it is handed out, else the last
 //!   owner's bytes would show; a new heap is zero already.
-//! - A tile goes back ([`give_back`]) after its page was unmapped (`map`
-//!   with no tile) or its reserved buffer let go of, and it is free for
-//!   another page only once every submission begun so far has finished
-//!   (`host::retire`). An empty heap goes back to the system only while
-//!   another heap of its kind is empty too (one spare), and also only after
-//!   those submissions (`host::retire`).
+//! - Runtime window tiles go back through [`queue_return`], which keeps
+//!   the resource and physical tile until a direct-queue fence after the
+//!   unmap completes. Offline probes may use [`give_back`] only after
+//!   explicitly waiting for their unmaps. One empty heap per kind is kept.
 //! - Never for memory opened in place (`crate::inplace`, a shadow's
 //!   `place`): mapping tiles into a heap opened on title memory removed the
 //!   device. Only heaps of our own are given out as tiles.
@@ -343,6 +341,137 @@ fn make_heap(device: &ID3D12Device, kind: Kind) -> Option<Heap> {
     })
 }
 
+fn stage51_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE51_TILE_PACK"))
+}
+fn stage51_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE51_TILE_RUNS"))
+}
+fn stage51_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE51_TILE_TRIM"))
+}
+// transactions, chunks, tiles, redundant new heaps discarded, region entries saved, pressure trims
+static STAGE51: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+// Best fit for the entire remaining request; if it cannot fit in one
+// existing heap, fill the largest available hole first. No live relocation.
+fn stage51_select(free: impl Iterator<Item=(usize,u32)>, need: u32) -> Option<usize> {
+    free.filter(|&(_,n)| n != 0).min_by_key(|&(i,n)| {
+        if n >= need { (0,n,i) } else { (1,u32::MAX-n,i) }
+    }).map(|(i,_)| i)
+}
+
+fn stage51_release_heap(kind: Kind, h: Heap) {
+    let stats = &KIND_STATS[kind.index()];
+    stats[3].fetch_sub(1,Ordering::Relaxed);
+    stats[5].fetch_add(1,Ordering::Relaxed);
+    // Only never-published heaps or heaps with no outstanding tiles reach
+    // here after the mapping fence. No new submission can acquire them.
+    drop((h.buffer,h.heap));
+}
+
+/// All-or-nothing admission. Reserve a batch under one pool lock per heap,
+/// not one lock and full heap search per page. Unpublished tiles may be
+/// rolled back immediately. The caller still owns publication ordering.
+pub(crate) fn reserve_tiles(kind: Kind, n: usize) -> Option<Vec<Tile>> {
+    if !stage51_pack() { return stage45_reserve_all(n,|| take(kind),return_unpublished); }
+    if !usable(kind) { return None; }
+    let host = host()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).ok()?;
+    let stats = &KIND_STATS[kind.index()];
+    STAGE51[0].fetch_add(1,Ordering::Relaxed);
+    let mut fresh: Option<Heap> = None;
+    while out.len() < n {
+        let need = (n-out.len()).min(heap_tiles() as usize) as u32;
+        let mut p = pool(kind);
+        let found = stage51_select(p.heaps.iter().enumerate().filter_map(|(i,h)|
+            h.as_ref().map(|h|(i,heap_tiles()-h.taken))),need);
+        let index = match (found,fresh.take()) {
+            (Some(i),Some(h)) => {
+                // Another thread made space while creation was in flight.
+                // Use existing capacity first; retain the fresh heap only
+                // until this transaction is satisfied or needs it.
+                fresh=Some(h);
+                i
+            }
+            (Some(i),None) => i,
+            (None,Some(h)) => {
+                if let Some(i)=p.heaps.iter().position(Option::is_none) { p.heaps[i]=Some(h); i }
+                else { p.heaps.push(Some(h)); p.heaps.len()-1 }
+            }
+            (None,None) => {
+                drop(p);
+                match make_heap(&host.device,kind) {
+                    Some(h) => { fresh=Some(h); continue; }
+                    None => {
+                        STATS[4].fetch_add(1,Ordering::Relaxed);
+                        for tile in out { return_unpublished(tile); }
+                        return None;
+                    }
+                }
+            }
+        };
+        let h=p.heaps[index].as_mut().expect("selected live heap");
+        let count=need.min(heap_tiles()-h.taken);
+        // Prefer a contiguous free run when one can hold this chunk.
+        let first = stage51_free_run(&h.free,count);
+        let begin=out.len();
+        let mut reused=[0u64;WORDS];
+        for k in 0..count {
+            let tile_index=first.map_or_else(||h.first_free().expect("free tile"),|at|at+k);
+            let (word,bit)=(tile_index as usize/64,1u64<<(tile_index%64));
+            h.free[word]&=!bit;
+            if h.used[word]&bit!=0 { reused[word]|=bit; }
+            h.used[word]|=bit;
+            h.taken+=1;
+            out.push(Tile {kind,heap:h.heap.clone(),heap_index:index,tile_index,
+                cpu:unsafe {h.cpu.add(tile_index as usize*TILE as usize)},returned:false});
+        }
+        drop(p);
+        stats[1].fetch_add(count as u64,Ordering::Relaxed);
+        STAGE51[1].fetch_add(1,Ordering::Relaxed);
+        STAGE51[2].fetch_add(count as u64,Ordering::Relaxed);
+        // Exclusively reserved and not published; no GPU user can see this.
+        for tile in &out[begin..] {
+            let i=tile.tile_index;
+            if reused[i as usize/64]&(1u64<<(i%64))!=0 {
+                unsafe {std::ptr::write_bytes(tile.cpu,0,TILE as usize)};
+            }
+        }
+    }
+    if let Some(h)=fresh {
+        STAGE51[3].fetch_add(1,Ordering::Relaxed);
+        stage51_release_heap(kind,h);
+    }
+    Some(out)
+}
+
+fn stage51_free_run(free:&[u64;WORDS], count:u32)->Option<u32> {
+    if count==0 {return None;}
+    if count==1 {
+        let word=free.iter().position(|&w|w!=0)?;
+        return Some(word as u32*64+free[word].trailing_zeros());
+    }
+    let mut run=0;
+    for (word,&bits) in free.iter().enumerate() {
+        if bits==0 {run=0;continue;}
+        if bits==u64::MAX {
+            run+=64;
+            if run>=count {return Some((word as u32+1)*64-run);}
+            continue;
+        }
+        for bit in 0..64 {
+            if bits&(1u64<<bit)!=0 {run+=1;if run>=count {return Some(word as u32*64+bit+1-run);}}
+            else {run=0;}
+        }
+    }
+    None
+}
+
 /// A tile of `kind`: the first free one of the pool's heaps, or the first
 /// of a new heap if none is free. Its 64 KiB are zeros: a tile taken
 /// before is zeroed through its mapping, a new heap's are zeros already.
@@ -417,12 +546,9 @@ pub(crate) fn take(kind: Kind) -> Option<Tile> {
     Some(tile)
 }
 
-// Stage 45 reservation primitive. Do not publish a partial set of pages:
-// either the complete reservation exists or every acquired item is returned.
-// The caller must publish mappings only after success. This is presently
-// used by the offline multi-window test, not the gameplay write path.
-#[cfg(test)]
-fn stage45_reserve_all<T>(n: usize, mut take: impl FnMut() -> Option<T>, mut rollback: impl FnMut(T)) -> Option<Vec<T>> {
+// Transactional reservation: never publish a partial set of mappings.
+// Used by both the standalone probes and the Stage 50 shadow admission path.
+pub(crate) fn stage45_reserve_all<T>(n: usize, mut take: impl FnMut() -> Option<T>, mut rollback: impl FnMut(T)) -> Option<Vec<T>> {
     let mut out = Vec::new();
     out.try_reserve_exact(n).ok()?;
     for _ in 0..n {
@@ -574,13 +700,110 @@ pub(crate) fn map(resource: &ID3D12Resource, page: u32, tile: Option<&Tile>) {
 /// The mappings asked for and not issued yet ([`queue_map`]): the reserved
 /// buffer, its page, and the tile's heap, its place in the heap and its
 /// kind (none: the page is unmapped).
-struct Pending(Vec<(ID3D12Resource, u32, Option<(ID3D12Heap, u32, Kind)>)>);
+struct Pending(
+    Vec<(ID3D12Resource, u32, Option<(ID3D12Heap, u32, Kind)>)>,
+    Vec<(ID3D12Resource, Tile)>,
+);
 
 // SAFETY: buffers and heaps of the device (free-threaded objects), touched
 // only behind the lock of `PENDING`.
 unsafe impl Send for Pending {}
 
-static PENDING: Mutex<Pending> = Mutex::new(Pending(Vec::new()));
+static PENDING: Mutex<Pending> = Mutex::new(Pending(Vec::new(), Vec::new()));
+
+// The reserved resource and the physical tile must survive the actual
+// queue unmap, not just the submission that last held the Shadow. A fence
+// in the mapping queue's own order proves that it is no longer aliased.
+struct MappingRetirement {
+    fence: ID3D12Fence,
+    next: u64,
+    batches: std::collections::VecDeque<(u64, Vec<(ID3D12Resource, Tile)>)>,
+}
+// SAFETY: free-threaded D3D12 objects, accessed under the mutex.
+unsafe impl Send for MappingRetirement {}
+static MAPPING_RETIRE: Mutex<Option<MappingRetirement>> = Mutex::new(None);
+static STAGE50_RETIRED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Return a reservation that was never published, or whose mapping fence
+/// has completed. The caller must prove there are no remaining GPU users.
+pub(crate) fn return_unpublished(mut tile: Tile) {
+    tile.returned = true;
+    put_back(&tile);
+}
+
+/// Queue all of one transaction's new mappings together. The caller still
+/// owns each Tile and only publishes its CPU pointer after this succeeds.
+pub(crate) fn queue_maps<'a>(resource: &ID3D12Resource, pages: impl IntoIterator<Item = (u32, &'a Tile)>) {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.0.extend(pages.into_iter().map(|(page,tile)|
+        (resource.clone(),page,Some((tile.heap.clone(),tile.tile_index,tile.kind)))));
+}
+
+/// A dying shadow must unmap even when no descriptor seems to hold it:
+/// a not-yet-issued map request may still hold its resource. Enqueue the
+/// unmap and its physical ownership together under the same lock.
+pub(crate) fn queue_return(resource: &ID3D12Resource, page: u32, tile: Tile) {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.0.push((resource.clone(),page,None));
+    pending.1.push((resource.clone(),tile));
+    STAGE50_RETIRED[0].fetch_add(1, Ordering::Relaxed);
+}
+
+fn poll_mapping_retire() {
+    let done = {
+        let mut state = MAPPING_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = state.as_mut() else { return; };
+        let completed = unsafe { state.fence.GetCompletedValue() };
+        if completed == u64::MAX { crate::host::fail(format_args!("sparse mapping retirement fence removed")); }
+        let mut done = Vec::new();
+        while state.batches.front().is_some_and(|(n,_)| *n <= completed) {
+            done.extend(state.batches.pop_front().unwrap().1);
+        }
+        done
+    };
+    let had_returns = !done.is_empty();
+    for (_resource,tile) in done {
+        // The mapping fence, not a CPU-side submission counter, proves that
+        // older direct-queue users and the unmap have finished.
+        return_unpublished(tile);
+        STAGE50_RETIRED[2].fetch_add(1,Ordering::Relaxed);
+    }
+    if had_returns && stage51_trim() && crate::residency::critical_commit() {
+        for kind in Kind::ALL {
+            let empty = {
+                let mut p=pool(kind);
+                p.heaps.iter_mut().filter_map(|slot| {
+                    if slot.as_ref().is_some_and(|h|h.taken==0) {slot.take()} else {None}
+                }).collect::<Vec<_>>()
+            };
+            for h in empty {
+                STAGE51[5].fetch_add(1,Ordering::Relaxed);
+                stage51_release_heap(kind,h);
+            }
+        }
+    }
+}
+
+fn fence_mapping_returns(host: &crate::host::Host, returned: Vec<(ID3D12Resource, Tile)>) {
+    if returned.is_empty() { return; }
+    let mut state = MAPPING_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = state.get_or_insert_with(|| {
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE) }
+            .unwrap_or_else(|e| crate::host::fail(format_args!("sparse mapping retirement fence: {e}")));
+        MappingRetirement { fence, next: 0, batches: Default::default() }
+    });
+    state.next += 1;
+    let n = state.next;
+    // Keep the objects owned even if the driver refuses the signal.
+    STAGE50_RETIRED[1].fetch_add(returned.len() as u64, Ordering::Relaxed);
+    state.batches.push_back((n,returned));
+    unsafe { host.queue().Signal(&state.fence,n) }
+        .unwrap_or_else(|e| crate::host::fail(format_args!("sparse mapping retirement signal: {e}")));
+}
+
+pub(crate) fn stage50_retire_stats() -> [u64;3] {
+    STAGE50_RETIRED.each_ref().map(|n|n.load(Ordering::Relaxed))
+}
 
 /// Asks for page `page` of the reserved buffer `resource` to be mapped to
 /// `tile` or, with no tile, unmapped. May be called from any thread (the
@@ -620,13 +843,21 @@ struct Call {
 pub(crate) fn map_pending() {
     #[cfg(debug_assertions)]
     debug_assert!(crate::host::submitting_here(), "tile mappings issued outside the preparing of a submission");
-    let pending = std::mem::take(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()).0);
-    if pending.is_empty() {
-        return;
-    }
-    let Some(host) = host() else {
-        return;
+    flush_pending();
+}
+
+fn flush_pending() {
+    poll_mapping_retire();
+    let Some(host) = host() else { return; };
+    let Pending(pending,returned) = {
+        let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *p,Pending(Vec::new(),Vec::new()))
     };
+    if pending.is_empty() { return; }
+    // Older published lists must actually reach the direct queue before a
+    // new mapping or unmapping. GPU completion is not needed here: queue
+    // order provides it, and the retirement fence is signalled afterwards.
+    crate::host::wait_sent();
     let queue = host.queue();
     // By buffer, in the order first asked for, then by page: the last
     // asking for a page wins (a page mapped and unmapped again is unmapped).
@@ -690,6 +921,27 @@ pub(crate) fn map_pending() {
             issue(queue, &resource, call);
         }
     }
+    fence_mapping_returns(host,returned);
+}
+
+// Preserve input order and last-wins semantics; only consecutive virtual
+// pages AND consecutive physical tiles (or consecutive nulls) merge.
+fn stage51_mapping_runs(pages:&[u32],flags:&[D3D12_TILE_RANGE_FLAGS],starts:&[u32],merge:bool)
+    -> Vec<(u32,D3D12_TILE_RANGE_FLAGS,u32,u32)> {
+    let mut out:Vec<(u32,D3D12_TILE_RANGE_FLAGS,u32,u32)>=Vec::with_capacity(pages.len());
+    for ((&page,&flag),&start) in pages.iter().zip(flags).zip(starts) {
+        if merge {
+            if let Some((p,f,s,count))=out.last_mut() {
+                if *f==flag && p.checked_add(*count)==Some(page) &&
+                    (flag==D3D12_TILE_RANGE_FLAG_NULL ||
+                     (flag==D3D12_TILE_RANGE_FLAG_NONE && s.checked_add(*count)==Some(start))) {
+                    *count+=1;continue;
+                }
+            }
+        }
+        out.push((page,flag,start,1));
+    }
+    out
 }
 
 /// One call of [`map_pending`]: each page named is a region of one tile and
@@ -699,40 +951,44 @@ fn issue(queue: &ID3D12CommandQueue, resource: &ID3D12Resource, call: &Call) {
     if n == 0 {
         return;
     }
-    let coordinates: Vec<D3D12_TILED_RESOURCE_COORDINATE> = call
-        .pages
-        .iter()
-        .map(|&page| D3D12_TILED_RESOURCE_COORDINATE {
-            X: page,
-            Y: 0,
-            Z: 0,
-            Subresource: 0,
-        })
-        .collect();
-    let sizes = vec![
-        D3D12_TILE_REGION_SIZE {
-            NumTiles: 1,
-            ..Default::default()
-        };
-        n
-    ];
-    let counts = vec![1u32; n];
+    let (coordinates,sizes,flags,starts,counts) = if stage51_runs() {
+        let runs=stage51_mapping_runs(&call.pages,&call.flags,&call.starts,true);
+        let coordinates:Vec<_>=runs.iter().map(|&(page,_,_,_)|D3D12_TILED_RESOURCE_COORDINATE {
+            X:page,Y:0,Z:0,Subresource:0,
+        }).collect();
+        let sizes:Vec<_>=runs.iter().map(|&(_,_,_,count)|D3D12_TILE_REGION_SIZE {
+            NumTiles:count,..Default::default()
+        }).collect();
+        let flags:Vec<_>=runs.iter().map(|&(_,flag,_,_)|flag).collect();
+        let starts:Vec<_>=runs.iter().map(|&(_,_,start,_)|start).collect();
+        let counts:Vec<_>=runs.iter().map(|&(_,_,_,count)|count).collect();
+        STAGE51[4].fetch_add((n-runs.len()) as u64,Ordering::Relaxed);
+        (coordinates,sizes,std::borrow::Cow::Owned(flags),std::borrow::Cow::Owned(starts),counts)
+    } else {
+        let coordinates:Vec<_>=call.pages.iter().map(|&page|D3D12_TILED_RESOURCE_COORDINATE {
+            X:page,Y:0,Z:0,Subresource:0,
+        }).collect();
+        let sizes=vec![D3D12_TILE_REGION_SIZE{NumTiles:1,..Default::default()};n];
+        (coordinates,sizes,std::borrow::Cow::Borrowed(call.flags.as_slice()),
+            std::borrow::Cow::Borrowed(call.starts.as_slice()),vec![1u32;n])
+    };
+    let entries=coordinates.len() as u32;
     let began = std::time::Instant::now();
     // SAFETY: a live reserved buffer (held by the caller) and, if given, a
-    // live heap of ours (held by the call); `n` regions of one tile each at
-    // pages of the buffer, and `n` ranges of one tile each, in arrays of `n`
+    // live heap of ours (held by the call); `entries` contiguous regions at
+    // pages of the buffer, and matching physical ranges, in arrays of `entries`
     // entries that live through the call. A range with the null flag names
     // no tile of the heap, and a call of such ranges alone names no heap.
     unsafe {
         queue.UpdateTileMappings(
             resource,
-            n as u32,
+            entries,
             Some(coordinates.as_ptr()),
             Some(sizes.as_ptr()),
             call.heap.as_ref(),
-            n as u32,
-            Some(call.flags.as_ptr()),
-            Some(call.starts.as_ptr()),
+            entries,
+            Some(flags.as_ptr()),
+            Some(starts.as_ptr()),
             Some(counts.as_ptr()),
             D3D12_TILE_MAPPING_FLAG_NONE,
         );
@@ -812,6 +1068,22 @@ pub(crate) fn line() -> String {
             get(&s[4]),
             get(&s[5]),
         ));
+    }
+    let mut occupancy=Vec::new();
+    if stage51_pack() || stage51_runs() || stage51_trim() {
+        for kind in Kind::ALL {
+            let p=pool(kind);
+            let mut heaps=0u64;let mut taken=0u64;let mut empty=0u64;let mut partial=0u64;
+            for h in p.heaps.iter().flatten() {
+                heaps+=1;taken+=u64::from(h.taken);
+                if h.taken==0 {empty+=1;} else if h.taken<heap_tiles(){partial+=1;}
+            }
+            occupancy.push(format!("{} capacity={}MiB occupied={}MiB free={}MiB empty={} partial={}",
+                kind.name(),heaps*heap_bytes()>>20,taken*TILE>>20,(heaps*u64::from(heap_tiles())-taken)*TILE>>20,empty,partial));
+        }
+        tracing::info!(transactions=get(&STAGE51[0]),chunks=get(&STAGE51[1]),pages=get(&STAGE51[2]),
+            redundant_heaps=get(&STAGE51[3]),mapping_entries_omitted=get(&STAGE51[4]),pressure_trims=get(&STAGE51[5]),
+            occupancy=%occupancy.join("; "),"stage51 tile packing (cumulative; occupancy live)");
     }
     let calls = get(&STATS[0]);
     let a_call = |v: u64| if calls == 0 { 0.0 } else { v as f64 / calls as f64 };
@@ -911,6 +1183,7 @@ fn probe_kind(host: &crate::host::Host, kind: Kind) -> Result<(bool, bool, u64),
             to.add(i).write_volatile(pattern(i));
         }
     }
+    crate::host::wait_sent();
     let began = std::time::Instant::now();
     map(&buffer, 1, Some(&tile));
     let map_us = began.elapsed().as_micros() as u64;
@@ -943,9 +1216,9 @@ fn probe_kind(host: &crate::host::Host, kind: Kind) -> Result<(bool, bool, u64),
         Ok((pattern_ok, zeros_ok))
     })();
     map(&buffer, 1, None);
-    give_back(tile);
-    // (The reserved buffer goes after the submissions that might name it.)
-    crate::host::retire_resource(buffer);
+    fence_mapping_returns(host,vec![(buffer,tile)]);
+    crate::host::upcheck::run(host, |_| {}).ok_or("unmap fence could not be waited for")?;
+    poll_mapping_retire();
     looked.map(|(pattern_ok, zeros_ok)| (pattern_ok, zeros_ok, map_us))
 }
 
@@ -1103,4 +1376,139 @@ fn stage45_sparse_many_windows() {
     crate::host::upcheck::run(host, |_| {}).expect("all sparse unmaps completed");
     for tile in tiles { give_back(tile); }
     println!("STAGE45_SPARSE,windows={N},virtual_bytes={virtual_bytes},mapped_bytes={},pool_heap_bytes={heap_bytes_now},heap_granularity={},map_calls={map_calls},alloc_ms={alloc_ms:.3},map_ms={map_ms:.3},verified_bytes={bytes}",N as u64*ACTIVE as u64*TILE,heap_bytes());
+}
+
+#[cfg(test)]
+pub(crate) fn stage50_test_flush() { flush_pending(); }
+#[cfg(test)]
+pub(crate) fn stage50_test_poll() { poll_mapping_retire(); }
+
+// Sequential copy-only alias probe, not a production shared-owner path.
+// A/B map one physical tile at distinct virtual offsets; explicit alias
+// barriers and fences separate each access. Test both directions before
+// considering a general shared physical page table.
+#[test]
+#[ignore = "hardware canonical tile alias probe"]
+fn stage50_canonical_tile_alias() {
+    let host=host().expect("D3D12 host");
+    if !usable(Kind::Plain) { println!("STAGE50_INCONCLUSIVE,plain tiles unsupported"); return; }
+    let a=reserved_buffer(4*TILE).expect("reserved A");
+    let b=reserved_buffer(4*TILE).expect("reserved B");
+    let tile=take(Kind::Plain).expect("one physical tile");
+    unsafe { std::ptr::write_bytes(tile.cpu(),0x31,TILE as usize); }
+    map(&a,1,Some(&tile));
+    map(&b,2,Some(&tile));
+    let back=host.read_back_buffer(3*TILE).expect("readback");
+    let (src,data)=host.upload_buffer(TILE).expect("upload");
+    unsafe { std::ptr::write_bytes(data,0x7e,TILE as usize); }
+    let barrier=|| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    crate::host::upcheck::run(host, |list| unsafe {
+        list.ResourceBarrier(&[barrier()]);
+        list.CopyBufferRegion(&back,0,&a,TILE,TILE);
+    }).expect("initial alias read");
+    crate::host::upcheck::run(host, |list| unsafe {
+        list.ResourceBarrier(&[barrier()]);
+        list.CopyBufferRegion(&b,2*TILE,&src,0,TILE);
+    }).expect("alias B write");
+    crate::host::upcheck::run(host, |list| unsafe {
+        list.ResourceBarrier(&[barrier()]);
+        list.CopyBufferRegion(&back,TILE,&a,TILE,TILE);
+        list.ResourceBarrier(&[barrier()]);
+        list.CopyBufferRegion(&back,2*TILE,&b,2*TILE,TILE);
+    }).expect("alias reads after write");
+    let mut ptr=std::ptr::null_mut();
+    unsafe {
+        back.Map(0,Some(&D3D12_RANGE { Begin:0,End:(3*TILE) as usize }),Some(&mut ptr)).unwrap();
+        assert!(!ptr.is_null());
+        for (i,chunk) in std::slice::from_raw_parts(ptr.cast::<u8>(),(3*TILE) as usize).chunks_exact(TILE as usize).enumerate() {
+            assert!(chunk.iter().all(|&v|v==if i==0 {0x31} else {0x7e}),"alias read {i}");
+        }
+        back.Unmap(0,Some(&D3D12_RANGE {Begin:0,End:0}));
+        assert_eq!(tile.cpu().read_volatile(),0x7e);
+    }
+    queue_map(&a,1,None);
+    queue_return(&b,2,tile);
+    flush_pending();
+    crate::host::upcheck::run(host, |_| {}).expect("alias unmaps fenced");
+    poll_mapping_retire();
+    println!("STAGE50_ALIAS,virtual_bytes={},unique_backing_bytes={TILE},verified_bytes={}",8*TILE,3*TILE);
+}
+
+#[test]
+fn stage51_tile_selection_and_runs() {
+    assert_eq!(stage51_select([(0,0),(1,10),(2,4),(3,16)].into_iter(),4),Some(2));
+    assert_eq!(stage51_select([(0,0),(1,10),(2,4),(3,16)].into_iter(),17),Some(3));
+    assert_eq!(stage51_select([(0,0)].into_iter(),1),None);
+    let mut bits=[0u64;WORDS];bits[0]=0xf000000000000000;bits[1]=15;
+    assert_eq!(stage51_free_run(&bits,8),Some(60));
+    assert_eq!(stage51_free_run(&bits,9),None);
+    assert_eq!(stage51_free_run(&bits,1),Some(60));
+    let f=D3D12_TILE_RANGE_FLAG_NONE;let z=D3D12_TILE_RANGE_FLAG_NULL;
+    let p=[0,1,2,3,5,6,8,9,10];let flags=[f,f,f,f,z,z,f,f,f];let starts=[9,10,15,16,0,0,3,3,4];
+    let runs=stage51_mapping_runs(&p,&flags,&starts,true);
+    assert_eq!(runs,vec![(0,f,9,2),(2,f,15,2),(5,z,0,2),(8,f,3,1),(9,f,3,2)]);
+    let expanded:Vec<_>=runs.iter().flat_map(|&(p,f,s,n)|(0..n).map(move|i|(p+i,f,if f==z {0}else{s+i}))).collect();
+    assert_eq!(expanded,stage51_mapping_runs(&p,&flags,&starts,false).into_iter().map(|(p,f,s,_)|(p,f,s)).collect::<Vec<_>>());
+}
+
+#[test]
+#[ignore = "hardware packed tile admission and contiguous runs"]
+fn stage51_packed_tiles_gpu() {
+    let host=host().expect("D3D12 host");let kind=Kind::Plain;
+    if !usable(kind) {println!("STAGE51_INCONCLUSIVE,plain tiles unsupported");return;}
+    let n=64usize;let resource=reserved_buffer(n as u64*TILE).expect("reserved buffer");
+    let started=std::time::Instant::now();
+    let tiles=reserve_tiles(kind,n).expect("packed transaction");
+    let alloc_ms=started.elapsed().as_secs_f64()*1000.0;
+    for (i,tile) in tiles.iter().enumerate() {unsafe {std::ptr::write_bytes(tile.cpu(),(i+1) as u8,TILE as usize)};}
+    queue_maps(&resource,tiles.iter().enumerate().map(|(i,t)|(i as u32,t)));
+    let before=STATS[0].load(Ordering::Relaxed);let saved=STAGE51[4].load(Ordering::Relaxed);
+    flush_pending();
+    let map_calls=STATS[0].load(Ordering::Relaxed)-before;
+    let entries_saved=STAGE51[4].load(Ordering::Relaxed)-saved;
+    let back=host.read_back_buffer(n as u64*TILE).expect("readback");
+    crate::host::upcheck::run(host,|list|unsafe {list.CopyBufferRegion(&back,0,&resource,0,n as u64*TILE)}).expect("copy");
+    let mut ptr=std::ptr::null_mut();
+    unsafe {
+        back.Map(0,None,Some(&mut ptr)).unwrap();
+        for (i,bytes) in std::slice::from_raw_parts(ptr.cast::<u8>(),n*TILE as usize).chunks_exact(TILE as usize).enumerate() {
+            assert!(bytes.iter().all(|&b|b==(i+1) as u8),"page {i}");
+        }
+        back.Unmap(0,Some(&D3D12_RANGE{Begin:0,End:0}));
+    }
+    for (i,tile) in tiles.into_iter().enumerate(){queue_return(&resource,i as u32,tile);}
+    flush_pending();crate::host::upcheck::run(host,|_|{}).expect("unmap fence");poll_mapping_retire();
+    println!("STAGE51_PACKED,pack={},runs={},tiles={n},alloc_ms={alloc_ms:.3},map_calls={map_calls},entries_saved={entries_saved},verified_bytes={}",stage51_pack(),stage51_runs(),n as u64*TILE);
+    println!("{}",line());
+}
+
+#[test]
+fn stage51_packing_preserves_capacity_and_fills_existing_heaps() {
+    // Two holes, one large enough for the whole transaction: old first-fit
+    // would use both heaps, best fit uses only one, preserving the small hole.
+    let mut free=[3u32,9,5,0];
+    let mut left=5u32;
+    let mut chunks=0;
+    while left!=0 {
+        let at=stage51_select(free.iter().copied().enumerate(),left).unwrap();
+        let n=free[at].min(left);free[at]-=n;left-=n;chunks+=1;
+    }
+    assert_eq!(chunks,1);assert_eq!(free,[3,9,0,0]);
+    // A request bigger than all holes must not create a heap while space
+    // remains, even when spanning several heaps is unavoidable.
+    let mut left=12u32;
+    while left!=0 {
+        let at=stage51_select(free.iter().copied().enumerate(),left).unwrap();
+        let n=free[at].min(left);free[at]-=n;left-=n;
+    }
+    assert_eq!(free,[0;4]);
 }

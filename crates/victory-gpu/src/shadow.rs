@@ -997,6 +997,30 @@ pub(crate) fn windows_tiled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_TILED").is_some_and(|v| v == "1"))
 }
 
+// The plain sparse experiment is distinct from the historical mapped
+// experiment. Keep committed mapped/local windows as the first choices.
+fn stage50_plain_sparse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE50_PLAIN_SPARSE")) && windows_tiled()
+}
+
+// Initial admission is deliberately bounded: a fully named window has
+// little sparse upside, and a large request can cause a heap creation storm.
+// An unsized root asks for one byte here; its actual read/write ranges
+// are admitted later, before submission. This is not a shader-access proof.
+fn stage50_initial_pages(start: u64, len: u64, address: u64, end: u64) -> Option<std::ops::Range<usize>> {
+    if len == 0 || len > 16<<20 || !start.is_multiple_of(TILE as u64) || !len.is_multiple_of(TILE as u64) { return None; }
+    if address < start || end <= address || end > start.checked_add(len)? { return None; }
+    let first = ((address-start)/(TILE as u64)) as usize;
+    let last = ((end-start).div_ceil(TILE as u64)) as usize;
+    let pages = len as usize/TILE;
+    (last-first <= 128 && (last-first)*4 <= pages*3).then_some(first..last)
+}
+
+// Candidates, successful sparse owners, initial fallback, transactions,
+// admitted pages, failed transactions. Never report nominal VA as residency.
+static STAGE50_SPARSE: [AtomicU64;6] = [const { AtomicU64::new(0) };6];
+
 /// A page of a tiled window, and the tile it is given (as `crate::watch::PAGE`
 /// and [`PIECE`]: a page of title memory, a piece of the compare and a tile
 /// are the same 64 KiB of a window, which starts on a 64 KiB line).
@@ -4767,12 +4791,9 @@ impl Drop for Shadow {
         let mut tiled_window = false;
         if let Some(tiled) = self.tiled.take() {
             tiled_window = true;
-            // Every tile goes back to its pool once the submissions in the
-            // air have finished. If anything still holds the buffer (a
-            // descriptor slot), its pages are unmapped first, at the next
-            // submission, so that it reads zeros and not the tile's next
-            // owner.
-            let held = crate::host::references(&self.buffer) > 1;
+            // Retain the physical tiles until the mapping queue confirms
+            // the unmap itself. A pending map can hold a resource even if
+            // no descriptor does, so never rely on its COM refcount.
             let at = tiled_at(tiled.kind);
             let mapped = tiled.kind == crate::tilepool::Kind::Mapped;
             TILED[at][0].fetch_sub(1, Ordering::Relaxed);
@@ -4781,14 +4802,11 @@ impl Drop for Shadow {
                 let Some(tile) = tile else {
                     continue;
                 };
-                if held {
-                    crate::tilepool::queue_map(&self.buffer, page as u32, None);
-                }
                 TILED[at][2].fetch_sub(TILE as u64, Ordering::Relaxed);
                 if mapped {
                     WINDOW_MAPPED_BYTES.fetch_sub(TILE as u64, Ordering::Relaxed);
                 }
-                crate::tilepool::give_back(tile);
+                crate::tilepool::queue_return(&self.buffer, page as u32, tile);
             }
             // What is still kept for it, if it goes while young.
             if let Some(reserve) = &tiled.reserve {
@@ -5247,6 +5265,14 @@ static VERSION_CHECKS: AtomicU64 = AtomicU64::new(0);
 static VERSION_HITS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn log_stage10() {
+    if stage50_plain_sparse() {
+        let [candidates,owners,initial_fallback,transactions,pages,failed]=STAGE50_SPARSE.each_ref().map(|n|n.load(Ordering::Relaxed));
+        let [queued,signalled,recycled]=crate::tilepool::stage50_retire_stats();
+        tracing::info!(candidates,owners,initial_fallback,transactions,pages,failed,
+            virtual_mib=TILED[0][1].load(Ordering::Relaxed)>>20,
+            mapped_mib=TILED[0][2].load(Ordering::Relaxed)>>20,
+            queued,signalled,recycled,"stage50 sparse plain window admission (cumulative; virtual and mapped are live)");
+    }
     if stage49_pending_sparse() {
         let [queries,filtered,retries,omitted_pages]=STAGE49_PENDING.each_ref().map(|v|v.load(Ordering::Relaxed));
         tracing::info!(queries,filtered,retries,omitted_pages,"stage49 pending-write version floors (cumulative)");
@@ -7246,7 +7272,57 @@ impl Shadow {
     /// before that. None if this is no tiled window, or if the page has no
     /// tile and none could be had (counted; it reads zeros).
     fn ensure_page(&self, page: usize) -> Option<*mut u8> {
-        self.ensure_page_new(page).map(|(at, _)| at)
+        let result = self.ensure_page_new(page).map(|(at, _)| at);
+        if result.is_none() && stage50_plain_sparse() {
+            // A stable GPU address has already escaped. There is no safe
+            // replacement at this point; do not silently discard a write.
+            crate::host::fail(format_args!("stage50 sparse page admission failed after binding: {:#x}, page {page}",self.start));
+        }
+        result
+    }
+
+    // Reserve every missing page before publishing any new mapping, while
+    // the tile table excludes other admissions to this owner. The lock is
+    // not taken on the common already-populated path. All tile pointers
+    // remain valid until the shadow dies.
+    fn stage50_admit_pages(&self, range: std::ops::Range<usize>) -> Option<usize> {
+        self.stage51_admit_pages_with(range,crate::tilepool::reserve_tiles)
+    }
+
+    #[cfg(test)]
+    fn stage50_admit_pages_with(&self, range: std::ops::Range<usize>, mut take: impl FnMut(crate::tilepool::Kind) -> Option<crate::tilepool::Tile>) -> Option<usize> {
+        self.stage51_admit_pages_with(range,|kind,n|crate::tilepool::stage45_reserve_all(n,||take(kind),crate::tilepool::return_unpublished))
+    }
+
+    fn stage51_admit_pages_with(&self, range: std::ops::Range<usize>, reserve: impl FnOnce(crate::tilepool::Kind,usize) -> Option<Vec<crate::tilepool::Tile>>) -> Option<usize> {
+        let tiled = self.tiled.as_ref()?;
+        if range.start > range.end || range.end > tiled.cpu.len() { return None; }
+        if range.clone().all(|page| !tiled.cpu[page].load(Ordering::Acquire).is_null()) { return Some(0); }
+        let mut slots = tiled.tiles.lock().unwrap_or_else(|e|e.into_inner());
+        let missing: Vec<_> = range.filter(|&page|slots[page].is_none()).collect();
+        if missing.is_empty() { return Some(0); }
+        STAGE50_SPARSE[3].fetch_add(1,Ordering::Relaxed);
+        let Some(new) = reserve(tiled.kind,missing.len()) else {
+            tiled.failed.fetch_add(missing.len() as u64,Ordering::Relaxed);
+            TILED_PAGES[0].fetch_add(missing.len() as u64,Ordering::Relaxed);
+            STAGE50_SPARSE[5].fetch_add(1,Ordering::Relaxed);
+            return None;
+        };
+        crate::tilepool::queue_maps(&self.buffer,missing.iter().zip(&new).map(|(&page,tile)|(page as u32,tile)));
+        let count=missing.len();
+        for (page,tile) in missing.into_iter().zip(new) {
+            let ptr=tile.cpu();
+            slots[page]=Some(tile);
+            tiled.cpu[page].store(ptr,Ordering::Release);
+        }
+        let bytes=count as u64*TILE as u64;
+        TILED[tiled_at(tiled.kind)][2].fetch_add(bytes,Ordering::Relaxed);
+        if tiled.kind==crate::tilepool::Kind::Mapped {
+            WINDOW_MAPPED_BYTES.fetch_add(bytes,Ordering::Relaxed);
+            if let Some(reserve)=&tiled.reserve { reserve.use_up(bytes); }
+        }
+        STAGE50_SPARSE[4].fetch_add(count as u64,Ordering::Relaxed);
+        Some(count)
     }
 
     /// [`Shadow::ensure_page`], and whether the tile was taken by this call
@@ -7257,6 +7333,10 @@ impl Shadow {
         let there = cpu.load(Ordering::Acquire);
         if !there.is_null() {
             return Some((there, false));
+        }
+        if stage50_plain_sparse() {
+            let n=self.stage50_admit_pages(page..page+1)?;
+            return Some((cpu.load(Ordering::Acquire), n!=0));
         }
         let mut tiles = tiled.tiles.lock().unwrap_or_else(|e| e.into_inner());
         let slot = tiles.get_mut(page)?;
@@ -7312,6 +7392,9 @@ impl Shadow {
     /// and tried again at the next refresh ([`Shadow::page_failed`]).
     fn copy_tiled(&self, from: usize, to: usize) {
         let start = self.start as usize;
+        if stage50_plain_sparse() && from<to && self.stage50_admit_pages((from-start)/TILE..(to-start).div_ceil(TILE)).is_none() {
+            crate::host::fail(format_args!("stage50 sparse refresh admission failed after binding: {:#x}, {from:#x}..{to:#x}",self.start));
+        }
         let mut at = from;
         while at < to {
             let offset = at - start;
@@ -7352,6 +7435,12 @@ impl Shadow {
     fn tiled_written(&self, address: usize, len: usize) {
         let (from, to) = self.inside(address, len);
         if from >= to {
+            return;
+        }
+        if stage50_plain_sparse() {
+            let n=self.stage50_admit_pages(from/TILE..to.div_ceil(TILE)).unwrap_or_else(||
+                crate::host::fail(format_args!("stage50 sparse GPU-write admission failed after binding: {:#x}, {from:#x}..{to:#x}",self.start)));
+            TILED_PAGES[1].fetch_add(n as u64,Ordering::Relaxed);
             return;
         }
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -9401,7 +9490,7 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
     // whole buffer is asked for, as without tiled windows, and so it is when
     // the window was admitted but no reserved buffer could be made.)
     let mut whole_mapped = true;
-    if tiled && crate::tilepool::usable(crate::tilepool::Kind::Mapped) {
+    if tiled && !stage50_plain_sparse() && crate::tilepool::usable(crate::tilepool::Kind::Mapped) {
         match window_mapped_tiled(len) {
             Ok((buffer, reserve)) => {
                 let shadow = tiled_window(buffer, crate::tilepool::Kind::Mapped, Some(reserve));
@@ -9425,11 +9514,44 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
         if root_grid.is_some() { ROOT_DEMAND[1].fetch_add(len, Ordering::Relaxed); }
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    // Keep normal local and mapped windows. For the experimental nonlocal
+    // fallback, do not allocate a full staging resource just to discard it.
+    // Only admit sparse owners before publishing a stable GPU address.
+    let sparse_candidate = tiled && stage50_plain_sparse() && !windows_own()
+        && crate::tilepool::usable(crate::tilepool::Kind::Plain);
+    let initial=if sparse_candidate { stage50_initial_pages(start,len,address,end) } else { None };
+    let early_card = if initial.is_some() { window_room_for(len) } else { None };
+    let tried_card=initial.is_some();
+    if let Some(pages)=initial && early_card.is_none() {
+        STAGE50_SPARSE[0].fetch_add(1,Ordering::Relaxed);
+        if let Some(buffer)=crate::tilepool::reserved_buffer(len) {
+            let shadow=tiled_window(buffer,crate::tilepool::Kind::Plain,None);
+            if shadow.stage50_admit_pages(pages).is_some() {
+                STAGE50_SPARSE[1].fetch_add(1,Ordering::Relaxed);
+                note(&shadow);
+                if root_grid.is_some() { ROOT_DEMAND[1].fetch_add(len, Ordering::Relaxed); }
+                map.insert((start,len),shadow.clone());
+                return Some(shadow);
+            }
+            // Transaction failed: nothing mapped or published. The ordinary
+            // committed resource below can still be used for this binding.
+        }
+        STAGE50_SPARSE[2].fetch_add(1,Ordering::Relaxed);
+    }
+    let Some((buffer,data))=host().and_then(|h|h.shared_buffer(len)) else {
+        if let Some(on_card)=early_card {
+            // window_room_for charged both ledgers, but no Shadow owns it.
+            LOOSE_LOCAL_BYTES.fetch_sub(len,Ordering::Relaxed);
+            WINDOW_CARD_BYTES.fetch_sub(len,Ordering::Relaxed);
+            crate::host::retire_resource(on_card);
+        }
+        return None;
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card, loose_local) = match window_card_for(len) {
+    let card_choice=if tried_card { early_card.map(|buffer|(buffer,true)) } else { window_card_for(len) };
+    let (buffer, card, loose_local) = match card_choice {
         Some((on_card, local)) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
@@ -10639,4 +10761,95 @@ mod stage49_tests {
             println!("STAGE49_PENDING,fast={fast},stale={count},us={}",start.elapsed().as_micros());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stage50_sparse_initial_admission_bounds() {
+    let m=1u64<<20;
+    assert_eq!(stage50_initial_pages(4*m,4*m,5*m+1,5*m+2),Some(16..17));
+    assert_eq!(stage50_initial_pages(4*m,4*m,5*m,6*m),Some(16..32));
+    assert_eq!(stage50_initial_pages(4*m,4*m,4*m,8*m),None);
+    assert_eq!(stage50_initial_pages(4*m,4*m,3*m,5*m),None);
+    assert_eq!(stage50_initial_pages(4*m,4*m,7*m,9*m),None);
+    assert_eq!(stage50_initial_pages(4*m,32*m,5*m,6*m),None);
+    assert_eq!(stage50_initial_pages(4*m+1,4*m,5*m,6*m),None);
+    assert_eq!(stage50_initial_pages(4*m,4*m,5*m,5*m),None);
+}
+
+#[test]
+fn stage50_sparse_initial_ranges() {
+    let start=0x400000u64;
+    let p=TILE as u64;
+    assert_eq!(stage50_initial_pages(start,64*p,start+1,start+2),Some(0..1));
+    assert_eq!(stage50_initial_pages(start,64*p,start+p-1,start+p+1),Some(0..2));
+    assert_eq!(stage50_initial_pages(start,64*p,start,start+49*p),None);
+    assert_eq!(stage50_initial_pages(start,64*p,start,start+48*p),Some(0..48));
+    assert_eq!(stage50_initial_pages(start,64*p,start-1,start+p),None);
+    assert_eq!(stage50_initial_pages(start,64*p,start,start+65*p),None);
+    assert_eq!(stage50_initial_pages(start,512*p,start,start+p),None);
+}
+
+#[test]
+#[ignore = "hardware transactional sparse owner admission and retirement"]
+fn stage50_sparse_admission_gpu() {
+    let host=host().expect("D3D12 host");
+    use crate::tilepool::{self,Kind};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+    if !tilepool::usable(Kind::Plain) { println!("STAGE50_INCONCLUSIVE,plain tiles unsupported"); return; }
+    let p=TILE as u64;
+    let len=8*p;
+    let resource=tilepool::reserved_buffer(len).expect("reserved owner");
+    let mut shadow=Shadow::new(resource.clone(),std::ptr::null_mut(),unsafe {resource.GetGPUVirtualAddress()},0x400000,len);
+    shadow.window=true;
+    shadow.tiled=Some(Tiled::new(Kind::Plain,len,None));
+    let kind=tiled_at(Kind::Plain);
+    TILED[kind][0].fetch_add(1,Ordering::Relaxed);
+    TILED[kind][1].fetch_add(len,Ordering::Relaxed);
+    let mut attempts=0;
+    assert_eq!(shadow.stage50_admit_pages_with(1..5,|k| {
+        attempts+=1;
+        if attempts==3 { None } else { Some(tilepool::take(k).expect("injected test allocation")) }
+    }),None);
+    let t=shadow.tiled.as_ref().unwrap();
+    assert!(t.cpu.iter().all(|v|v.load(Ordering::Acquire).is_null()));
+    assert!(t.tiles.lock().unwrap().iter().all(Option::is_none));
+    assert_eq!(shadow.stage50_admit_pages(1..5),Some(4));
+    assert_eq!(shadow.stage50_admit_pages(2..4),Some(0));
+    for page in 1..5 { unsafe {std::ptr::write_bytes(t.cpu[page].load(Ordering::Acquire),0x41+page as u8,TILE);} }
+    tilepool::stage50_test_flush();
+    let (src,data)=host.upload_buffer(p).expect("upload");
+    unsafe {std::ptr::write_bytes(data,0xe5,TILE);}
+    crate::host::upcheck::run(host,|list|unsafe {list.CopyBufferRegion(&resource,2*p,&src,0,p);}).expect("GPU write");
+    let back=host.read_back_buffer(len).expect("readback");
+    crate::host::upcheck::run(host,|list|unsafe {list.CopyBufferRegion(&back,0,&resource,0,len);}).expect("GPU read");
+    let mut data=std::ptr::null_mut();
+    unsafe {
+        back.Map(0,Some(&D3D12_RANGE {Begin:0,End:len as usize}),Some(&mut data)).unwrap();
+        assert!(!data.is_null());
+        for (page,chunk) in std::slice::from_raw_parts(data.cast::<u8>(),len as usize).chunks_exact(TILE).enumerate() {
+            let expected=if page==2 {0xe5} else if (1..5).contains(&page) {0x41+page as u8} else {0};
+            assert!(chunk.iter().all(|&v|v==expected),"page {page}");
+        }
+        back.Unmap(0,Some(&D3D12_RANGE {Begin:0,End:0}));
+        assert_eq!(t.cpu[2].load(Ordering::Acquire).read_volatile(),0xe5);
+    }
+    let before=tilepool::stage50_retire_stats();
+    drop(shadow);
+    let queued=tilepool::stage50_retire_stats();
+    assert_eq!(queued[0]-before[0],4);
+    assert_eq!(queued[2],before[2]);
+    tilepool::stage50_test_flush();
+    crate::host::upcheck::run(host,|_|{}).expect("unmap completion");
+    tilepool::stage50_test_poll();
+    let after=tilepool::stage50_retire_stats();
+    assert_eq!(after[2]-before[2],4);
+    crate::host::upcheck::run(host,|list|unsafe {list.CopyBufferRegion(&back,0,&resource,0,len);}).expect("retired resource read");
+    unsafe {
+        back.Map(0,Some(&D3D12_RANGE {Begin:0,End:len as usize}),Some(&mut data)).unwrap();
+        assert!(!data.is_null());
+        assert!(std::slice::from_raw_parts(data.cast::<u8>(),len as usize).iter().all(|&v|v==0));
+        back.Unmap(0,Some(&D3D12_RANGE {Begin:0,End:0}));
+    }
+    println!("STAGE50_SPARSE,virtual_bytes={len},backed_bytes={},verified_bytes={},retired_tiles=4,injected_failure_rolled_back=1",4*p,2*len);
 }

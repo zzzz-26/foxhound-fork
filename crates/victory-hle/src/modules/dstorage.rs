@@ -1328,6 +1328,12 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            let [staged,bytes,prepare,publish,max_publish]=STAGE51_STAGE.each_ref().map(|v|v.load(Ordering::Relaxed));
+            if staged!=0 {
+                tracing::info!(staged,output_mib=bytes>>20,prepare_ms=prepare/1_000_000,
+                    publication_ms=publish/1_000_000,max_publication_us=max_publish/1000,
+                    "stage51 staged page streaming (cumulative worker time)");
+            }
             log_references(started);
             self.done = Default::default();
             self.bcpack = Default::default();
@@ -1465,12 +1471,51 @@ impl Lane {
     }
 }
 
+// Decode/read outside the physical destination mapping. Limit extra live
+// storage to small file-backed page requests, charged to the existing lane
+// staging budget. Never cache file or destination contents across requests.
+fn stage51_page_stage(request: &Request) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE51_PAGE_STAGE").is_some_and(|v|v=="1"))
+        && request.options & PAGE_DESTINATION != 0
+        && request.options & MEMORY_SOURCE == 0
+        && request.destination_size <= 1<<20
+        && request.source_size <= 1<<20
+        && request.intermediate_size <= 1<<20
+}
+// Successful staged requests, output bytes, time preparing and publishing,
+// longest publication. Counts are cumulative, time is aggregate workers.
+static STAGE51_STAGE: [AtomicU64;5]=[const {AtomicU64::new(0)};5];
+fn stage51_publish(request:&Request,len:usize,bytes:&[u8],started:std::time::Instant)->Result<(),HRESULT> {
+    STAGE51_STAGE[2].fetch_add(started.elapsed().as_nanos() as u64,Ordering::Relaxed);
+    let began=std::time::Instant::now();
+    let span=victory_gpu::timeline::span("streaming: staged publication");
+    // Preserve the original destination length and number of bytes written,
+    // including a short zlib output, and re-evaluate changed page lists.
+    let result=into_destination(request,len,|out| {
+        out[..bytes.len()].copy_from_slice(bytes);Ok(bytes.len())
+    });
+    span.end();
+    let ns=began.elapsed().as_nanos() as u64;
+    STAGE51_STAGE[3].fetch_add(ns,Ordering::Relaxed);
+    STAGE51_STAGE[4].fetch_max(ns,Ordering::Relaxed);
+    if result.is_ok() {
+        STAGE51_STAGE[0].fetch_add(1,Ordering::Relaxed);
+        STAGE51_STAGE[1].fetch_add(bytes.len() as u64,Ordering::Relaxed);
+    }
+    result
+}
+
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
 /// destination, memory sources need none (as on the console).
 fn staging_bytes(request: &Request) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    if stage51_page_stage(request) {
+        // Input, intermediate (if any), decoded output plus worst-case
+        // scatter scratch; the same scheduler still admits a large request alone.
+        u64::from(request.source_size)+u64::from(request.intermediate_size)+2*u64::from(request.destination_size)
+    } else if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
@@ -1915,6 +1960,12 @@ fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        if stage51_page_stage(request) {
+            let began=std::time::Instant::now();
+            let mut bytes=vec![0;size];
+            read_into(request,&mut bytes).map_err(|hr|fail(hr,"staged raw read"))?;
+            return stage51_publish(request,size,&bytes,began).map_err(|hr|fail(hr,"staged raw publication"));
+        }
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
@@ -1937,6 +1988,7 @@ fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -
     } else {
         None
     };
+    let stage_began=stage51_page_stage(request).then(std::time::Instant::now);
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
@@ -1950,14 +2002,22 @@ fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -
     if bc != 0 {
         sample(bc, size, &source);
     }
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out)
-            .inspect(|&n| short_output(request, n, out.len()))
-            .map_err(|hr| fail(hr, "zlib")),
-    })?;
+    let decode=|out:&mut [u8]| {
+        let _span=victory_gpu::timeline::span("streaming: decode output");
+        match tables {
+            Some(tables) => bcpack::decode(bc,&source,out,tables).map(|()|out.len())
+                .map_err(|e|fail(INVALID_DATA,&e.to_string())),
+            None => inflate(&source,out).inspect(|&n|short_output(request,n,out.len()))
+                .map_err(|hr|fail(hr,"zlib")),
+        }
+    };
+    if let Some(began)=stage_began {
+        let mut decoded=vec![0;size];
+        let written=decode(&mut decoded)?;
+        stage51_publish(request,size,&decoded[..written],began)?;
+    } else {
+        into_destination(request,size,decode)?;
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -2565,6 +2625,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .files;
+    let _span=victory_gpu::timeline::span("streaming: file read");
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
@@ -2664,6 +2725,7 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let _span=victory_gpu::timeline::span("streaming: physical destination");
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
@@ -3509,6 +3571,45 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn stage51_file_pages_raw_and_zlib() {
+        use crate::modules::xmem;
+        let allocate=|n:usize| {
+            let mut pages=vec![0usize;n];let mut count=n;
+            assert_eq!(xmem::XMemAllocatePhysicalPages(0,&mut count,pages.as_mut_ptr()),1);
+            pages
+        };
+        let a=allocate(3);let b=allocate(1);
+        let plain=pattern(2*PAGE+100);let packed=compress_zlib(&plain);
+        let raw:Vec<u8>=plain.iter().map(|b|b^0x55).collect();
+        let mut file_bytes=raw.clone();file_bytes.extend_from_slice(&packed);
+        let (_dir,file)=file_with(&file_bytes);
+        let mut lists=[a.clone(),vec![a[0],a[1],b[0]]];
+        for pages in &mut lists {
+            for (options,offset,source_size) in [(PAGE_DESTINATION,0,plain.len()),(PAGE_DESTINATION|ZLIB,plain.len() as u64,packed.len())] {
+                let expected=if options&ZLIB!=0 {&plain} else {&raw};
+                // Zlib is deliberately ten bytes short: leave the tail intact.
+                let dest_len=plain.len()+if options&ZLIB!=0 {10}else{0};
+                let mut r=request(options,pages.as_mut_ptr().cast(),dest_len,file,offset,source_size);
+                r.page_offset=50;
+                assert_eq!(execute(&r),Ok(()));
+                let mapped=xmem::XMemVirtualAlloc(std::ptr::null_mut(),3*PAGE,0x2000|0x2040_0000,0,0x04);
+                assert!(!mapped.is_null());
+                assert_eq!(xmem::XMemMapPhysicalPages(mapped,3,pages.as_ptr()),mapped);
+                let seen=unsafe {std::slice::from_raw_parts(mapped.cast::<u8>(),3*PAGE)};
+                assert_eq!(&seen[50..50+plain.len()],expected.as_slice());
+                assert!(seen[..50].iter().all(|&b|b==0));
+                assert!(seen[50+plain.len()..].iter().all(|&b|b==0));
+                assert_eq!(xmem::XMemMapPhysicalPages(mapped,3,std::ptr::null()),mapped);
+            }
+        }
+        assert_eq!(xmem::XMemFreePhysicalPages(3,a.as_ptr()),1);
+        assert_eq!(xmem::XMemFreePhysicalPages(1,b.as_ptr()),1);
+        let staged=STAGE51_STAGE[0].load(Ordering::Relaxed);
+        println!("STAGE51_STREAM,staged={staged},verified_bytes={}",plain.len()*4);
+        if std::env::var_os("VICTORY_STAGE51_PAGE_STAGE").is_some_and(|v|v=="1") {assert_eq!(staged,4);}
     }
 
     #[test]

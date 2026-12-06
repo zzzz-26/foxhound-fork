@@ -1409,6 +1409,11 @@ struct Hosted {
     refused_at: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    // Stage 50: keep a short history of actual eviction/recreation cycles
+    // on the resource itself, not a global address-keyed table that could
+    // conflate a new texture with a freed one.
+    stage50_evicted_at: std::sync::atomic::AtomicU64,
+    stage50_reused_at: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// [`TARGETS_ADDED`] (plus one) when [`alias_with`] last found no target at this texture's
@@ -2411,6 +2416,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        stage50_note_recreation(r,host.bytes);
         pc_idle_back(this as usize);
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
@@ -3180,13 +3186,17 @@ pub(crate) fn let_go_idle() {
     let (mut drain_count, mut drain_bytes) = (0u64, 0u64);
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
+    let prefer_cold=stage50_texture_reuse();
+    let rank_now=crate::host::now_ms().max(1);
     if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+                let rank=stage50_evict_rank(rank_now,used,r.host.stage50_reused_at.load(Relaxed),prefer_cold);
+                if rank.0 { STAGE50_REUSE_STATS[2].fetch_add(1,Relaxed); }
+                by_age.push((((rank.0 as u64)<<32)|rank.1,at));
             }
         }
         by_age.sort_unstable();
@@ -3268,12 +3278,17 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
+                stage50_note_eviction(r);
                 made.take()
             } else {
                 None
             }
         };
         if let Some((host, _)) = gone {
+            if prefer_cold && local_only && !drain {
+                let recent=stage50_recent(rank_now,r.host.stage50_reused_at.load(Relaxed));
+                STAGE50_REUSE_STATS[3+usize::from(recent)].fetch_add(host.bytes,Relaxed);
+            }
             if stale {
                 STALE_GONE[0].fetch_add(1, Relaxed);
                 STALE_GONE[1].fetch_add(host.bytes, Relaxed);
@@ -3404,11 +3419,12 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     let migration = *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0"));
     let pressure = *PRESSURE.get_or_init(|| crate::switch::on("VICTORY_PRESSURE_PC_TEXTURES"))
         && crate::residency::pressured();
+    let reuse=stage50_texture_reuse();
     let room = if migration {
-        memory.filter(|m| m[0] != 0).map_or(0, |[budget, used, ..]| {
-            let used = used.saturating_sub(crate::pool::texture_room())
+        memory.filter(|m| m[0] != 0).map_or(0, |[budget, real_used, ..]| {
+            let used = real_used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept() + crate::shadow::window_room_kept() + targets_room_kept();
-            back_room(room_line(budget), used)
+            back_room_with_real(room_line(budget), used, budget, real_used, reuse)
         })
     } else { 0 };
     // With no local room, cold nonlocal textures otherwise remain indefinitely
@@ -3456,7 +3472,7 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
             && !crate::texture::host_wrote(at)
             && std::sync::Arc::strong_count(host) == 1
             && crate::host::references(&host.texture) == 1;
-        if !idle || (pressure_only && host.bytes > room.saturating_sub(bytes)) {
+        if !idle || ((pressure_only || reuse) && !fits_promotion(bytes,host.bytes,room)) {
             return true;
         }
         // As the sweep lets one go (`let_go_idle`): its staging state with
@@ -3465,6 +3481,7 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         r.host.wanted.store(u32::MAX, Relaxed);
         r.host.used.store(0, Relaxed);
         if let Some((host, _)) = made.take() {
+            stage50_note_eviction(r);
             r.host.gone.store(true, Relaxed);
             went += 1;
             bytes += host.bytes;
@@ -3610,6 +3627,7 @@ fn let_go_pc_idle(all: &std::collections::BTreeSet<usize>) {
         r.host.wanted.store(u32::MAX, Relaxed);
         r.host.used.store(0, Relaxed);
         if let Some((host, _)) = made.take() {
+            stage50_note_eviction(r);
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -3668,6 +3686,59 @@ fn back_room_with_real(line: u64, credited_used: u64, budget: u64, real_used: u6
 #[cfg(any(windows, test))]
 fn fits_promotion(used: u64, next: u64, room: u64) -> bool {
     next <= room.saturating_sub(used)
+}
+
+// Repeated eviction/recreation is evidence of temporal locality. Prefer
+// cold candidates for the existing bounded byte target, but do not change
+// eligibility, resource reference proofs, or the amount to reclaim.
+#[cfg(windows)]
+fn stage50_texture_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE50_TEXTURE_REUSE"))
+}
+#[cfg(any(windows,test))]
+const STAGE50_REUSE_MS: u64 = 60_000;
+#[cfg(any(windows,test))]
+fn stage50_recent(now: u64, stamp: u64) -> bool {
+    stamp!=0 && now>=stamp && now-stamp<=STAGE50_REUSE_MS
+}
+#[cfg(any(windows,test))]
+fn stage50_evict_rank(now: u64, used: u64, recreated: u64, enabled: bool) -> (bool,u64) {
+    (enabled && stage50_recent(now,recreated),used & 0xffff_ffff)
+}
+#[cfg(windows)]
+static STAGE50_REUSE_STATS: [std::sync::atomic::AtomicU64;5] = [const {std::sync::atomic::AtomicU64::new(0)};5];
+#[cfg(windows)]
+fn stage50_note_eviction(r: &Resource) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if stage50_texture_reuse() { r.host.stage50_evicted_at.store(crate::host::now_ms().max(1),Relaxed); }
+}
+#[cfg(windows)]
+fn stage50_note_recreation(r: &Resource, bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !stage50_texture_reuse() { return; }
+    let now=crate::host::now_ms().max(1);
+    let evicted=r.host.stage50_evicted_at.swap(0,Relaxed);
+    if stage50_recent(now,evicted) {
+        r.host.stage50_reused_at.store(now,Relaxed);
+        STAGE50_REUSE_STATS[0].fetch_add(1,Relaxed);
+        STAGE50_REUSE_STATS[1].fetch_add(bytes,Relaxed);
+    }
+}
+#[test]
+fn stage50_texture_reuse_ranks_cold_first_and_expires() {
+    let now=70_000;
+    assert!(stage50_evict_rank(now,9,0,true)<stage50_evict_rank(now,1,20_000,true));
+    assert!(stage50_evict_rank(now,1,20_000,false)<stage50_evict_rank(now,9,0,false));
+    assert!(stage50_evict_rank(now,1,9_999,true)<stage50_evict_rank(now,9,0,true));
+    assert!(!stage50_recent(now,now+1));
+    assert!(stage50_recent(now,10_000));
+    // A fixed byte target may still require the recent class. No candidate
+    // becomes ineligible solely because it was recreated.
+    let mut entries=[(stage50_evict_rank(now,1,20_000,true),4),(stage50_evict_rank(now,9,0,true),3)];
+    entries.sort_unstable();
+    assert_eq!(entries.iter().map(|x|x.1).sum::<u64>(),7);
+    assert_eq!(entries[0].1,3);
 }
 
 /// Effective `(idle_ms, most)` for [`let_go_idle`]: takes the stricter of the
@@ -4121,6 +4192,12 @@ pub(crate) fn texture_growth_permit(pc: bool, bytes: u64) -> Option<crate::resid
 #[cfg(windows)]
 pub(crate) fn log_texture_admission() {
     use std::sync::atomic::Ordering::Relaxed;
+    if stage50_texture_reuse() {
+        let [quick_recreated,quick_bytes,recent_candidates,cold_evicted,recent_evicted]=STAGE50_REUSE_STATS.each_ref().map(|n|n.load(Relaxed));
+        tracing::info!(quick_recreated,quick_recreated_mib=quick_bytes>>20,recent_candidates,
+            cold_evicted_mib=cold_evicted>>20,recent_evicted_mib=recent_evicted>>20,
+            "stage50 texture reuse-aware eviction (cumulative; same reclaim target)");
+    }
     let [local_allowed, local_denied, pc_allowed, pc_denied] = TEXTURE_ADMISSION_STATS.each_ref().map(|s| s.swap(0, Relaxed));
     if (local_allowed | local_denied | pc_allowed | pc_denied) != 0 {
         tracing::info!(local_allowed, local_denied, pc_allowed, pc_denied, "stage9 texture growth admission");
@@ -4705,6 +4782,8 @@ fn hand_out_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             refused_at: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
+            stage50_evicted_at: std::sync::atomic::AtomicU64::new(0),
+            stage50_reused_at: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             no_alias_at: std::sync::atomic::AtomicU64::new(0),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
