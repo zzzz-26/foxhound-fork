@@ -130,9 +130,20 @@ struct Page { data:Box<[u8]>, ranges:Vec<(usize,usize)> }
 impl Page {
     fn new()->Self {Self{data:vec![0;CHUNK].into_boxed_slice(),ranges:Vec::new()}}
 }
+// Bounded CPU snapshot recycling. A page is returned only after its exact
+// valid ranges have been copied into independent upload memory. The GPU
+// never sees the CPU page, so reuse requires no GPU fence. Unwritten holes
+// remain inaccessible: only ranges inserted by written() are published.
+const RECYCLE_LIMIT:usize=128;
+static RECYCLE_STATS:[AtomicU64;3]=[const{AtomicU64::new(0)};3];
+fn recycle_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||crate::switch::on("VICTORY_STAGE60_PAGE_REUSE"))
+}
 struct Feed {
     initial:Option<ID3D12Resource>,
     pages:BTreeMap<usize,Page>,
+    recycled:Vec<Page>,
     cards:Vec<(usize,usize)>,
     cards_seen:bool,
     regions:Vec<(usize,usize)>,
@@ -141,7 +152,7 @@ struct Feed {
     check_cursor:usize,
     range_count:usize,
 }
-static FEED:Mutex<Feed>=Mutex::new(Feed{initial:None,pages:BTreeMap::new(),cards:Vec::new(),cards_seen:false,
+static FEED:Mutex<Feed>=Mutex::new(Feed{initial:None,pages:BTreeMap::new(),recycled:Vec::new(),cards:Vec::new(),cards_seen:false,
     regions:Vec::new(),transient:None,model:None,check_cursor:0,range_count:0});
 fn state()->std::sync::MutexGuard<'static,Feed>{ FEED.lock().unwrap_or_else(|e|e.into_inner()) }
 
@@ -178,26 +189,18 @@ pub(crate) fn activate(shadow:Arc<Shadow>)->bool {
     // Read each byte of the initial image once; never read back WC upload
     // memory to build the diagnostic model.
     let mut initial_audit=None;
-    if checking() {
+    if checking() || audit_on() {
+        // A complete model permits verification of the actual complement of
+        // the producer-announced GPU map, including late bootstrap maps.
+        // Snapshot guest bytes once, before publication. Never read WC memory.
         let mut model=vec![0;len as usize];
         if !crate::host::read_into(at as *const u8,&mut model) {refuse("initial title bytes unavailable");return false;}
         bytes.copy_from_slice(&model);
-        if audit_on(){
-            initial_audit=Some(Audit{prefix:model[..TAIL_START as usize].to_vec(),
-                tail:model[TAIL_CPU as usize..].to_vec(),readback:None});
-        }
-        f.model=Some(model);
-    } else if audit_on(){
-        // Both CPU-owned spans must be modeled from the exact bytes placed
-        // in the initial upload; never reread write-combined upload memory.
-        let mut prefix=vec![0;TAIL_START as usize];
-        let mut tail=vec![0;(len-TAIL_CPU) as usize];
-        if !crate::host::read_into(at as *const u8,&mut prefix)
-            || !crate::host::read_into((at+TAIL_START) as *const u8,&mut bytes[TAIL_START as usize..TAIL_CPU as usize])
-            || !crate::host::read_into((at+TAIL_CPU) as *const u8,&mut tail){refuse("initial audit bytes unavailable");return false;}
-        bytes[..TAIL_START as usize].copy_from_slice(&prefix);
-        bytes[TAIL_CPU as usize..].copy_from_slice(&tail);
-        initial_audit=Some(Audit{prefix,tail,readback:None});
+        if checking() && audit_on(){
+            initial_audit=Some(Audit{expected:model.clone(),readback:None});
+            f.model=Some(model);
+        } else if checking(){f.model=Some(model);}
+        else{initial_audit=Some(Audit{expected:model,readback:None});}
     } else if !crate::host::read_into(at as *const u8,bytes) {
         refuse("initial title bytes unavailable");return false;
     }
@@ -234,7 +237,16 @@ pub(crate) fn written(at:usize,n:usize) {
         while pos<hi {
             let page=(pos-base)/CHUNK;let offset=(pos-base)%CHUNK;
             let count=(CHUNK-offset).min(hi-pos);
-            let p=f.pages.entry(page).or_insert_with(Page::new);
+            let Feed{pages,recycled,..}=&mut *f;
+            let p=pages.entry(page).or_insert_with(|| {
+                if let Some(p)=recycled.pop(){
+                    RECYCLE_STATS[0].fetch_add(1,Relaxed);
+                    p
+                } else {
+                    if recycle_on(){RECYCLE_STATS[1].fetch_add(1,Relaxed);}
+                    Page::new()
+                }
+            });
             if !crate::host::read_into(pos as *const u8,&mut p.data[offset..offset+count]) {
                 stop("announced bytes unavailable",pos as u64,count as u64);
             }
@@ -383,6 +395,30 @@ fn audit_on()->bool {
     static ON:OnceLock<bool>=OnceLock::new();
     mixed_on() && *ON.get_or_init(||crate::switch::on("VICTORY_STAGE58_GPU_AUDIT"))
 }
+// This is a diagnostic experiment, not a production ownership exception.
+// It deliberately does not admit explicit copies, raw-address writes, or
+// root UAVs. A changed byte outside the announced map remains a fatal error.
+fn generalized_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    cfg!(feature="diagnostics") && audit_on() && *ON.get_or_init(||crate::switch::on("VICTORY_STAGE60_UAV_AUDIT"))
+}
+static GENERALIZED_STATS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+// Return heap-relative CPU-owned intervals for any valid map, not just the
+// original frame-heaps layout. Normalize the producer ranges before subtraction.
+fn audit_ranges(base:u64,extent:u64,cards:&[(usize,usize)])->Option<Vec<(usize,usize)>> {
+    if extent==0 || !valid_card_map(cards,base,extent){return None;}
+    let end=base.checked_add(extent)?;
+    let (base,end)=(usize::try_from(base).ok()?,usize::try_from(end).ok()?);
+    Some(outside(base,end,&normalize(cards)).into_iter().map(|(a,b)|(a-base,b-base)).collect())
+}
+fn declared_cpu_bytes(base:u64,extent:u64,cards:&[(usize,usize)],at:u64,n:u64)->Option<u64> {
+    let last=at.checked_add(n)?;
+    if n==0 || at<base || last>base.checked_add(extent)? {return None;}
+    let a=usize::try_from(at-base).ok()?;
+    let b=usize::try_from(last-base).ok()?;
+    let ranges=audit_ranges(base,extent,cards)?;
+    Some(ranges.iter().map(|&(lo,hi)|hi.min(b).saturating_sub(lo.max(a)) as u64).sum())
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum MixedView { Full, Tail }
 fn known_mixed(base:u64,extent:u64,cards:&[(usize,usize)],at:u64,n:u64)->Option<MixedView> {
@@ -401,14 +437,29 @@ pub(crate) fn mixed_uav(at:u64,n:u64)->bool {
     let mut f=state();
     if !f.cards_seen && early_feed() {let _=establish_cards(&mut f,base,extent);}
     if !f.cards_seen {return false;}
-    let Some(view)=known_mixed(base,extent,&f.cards,at,n) else {return false;};
+    let view=known_mixed(base,extent,&f.cards,at,n);
+    let cpu_bytes=if view.is_some(){n-TAIL_GPU}
+        else if generalized_on(){
+            let Some(bytes)=declared_cpu_bytes(base,extent,&f.cards,at,n) else{return false;};
+            // Let the ordinary strict path handle entirely GPU-owned views.
+            if bytes==0{return false;}
+            let count=GENERALIZED_STATS[0].fetch_add(1,Relaxed)+1;
+            GENERALIZED_STATS[1].fetch_add(bytes,Relaxed);
+            if count<=16 || count.is_power_of_two(){
+                tracing::info!(address=format_args!("{at:#x}"),declared=n,cpu_declared=bytes,cards=?f.cards,count,
+                    "stage60 sized UAV admitted for diagnostic verification; not an ownership proof");
+            }
+            bytes
+        } else{return false;};
     let count=MIXED_STATS[0].fetch_add(1,Relaxed)+1;
-    MIXED_STATS[1].fetch_add(n-TAIL_GPU,Relaxed);
-    MIXED_STATS[match view {MixedView::Full=>5,MixedView::Tail=>6}].fetch_add(1,Relaxed);
+    MIXED_STATS[1].fetch_add(cpu_bytes,Relaxed);
+    if let Some(view)=view{
+        MIXED_STATS[match view {MixedView::Full=>5,MixedView::Tail=>6}].fetch_add(1,Relaxed);
+    }
     MIXED_USED.store(true,Release);
     add(7,n);
     if count<=4 || count.is_power_of_two(){
-        tracing::info!(address=format_args!("{at:#x}"),declared=n,?view,gpu_owned=TAIL_GPU,cpu_declared=n-TAIL_GPU,audit=audit_on(),count,"stage59 centralized mixed UAV retained at original extent (ownership assumption)");
+        tracing::info!(address=format_args!("{at:#x}"),declared=n,?view,gpu_owned=n-cpu_bytes,cpu_declared=cpu_bytes,audit=audit_on(),count,"stage59 centralized mixed UAV retained at original extent (ownership assumption)");
     }
     true
 }
@@ -416,8 +467,7 @@ pub(crate) fn mixed_uav(at:u64,n:u64)->bool {
 // model: newer pending snapshots have not yet gone up to the GPU. An audit
 // compares the old contents before publishing any of those snapshots.
 struct Audit {
-    prefix:Vec<u8>,
-    tail:Vec<u8>,
+    expected:Vec<u8>,
     readback:Option<AuditReadback>,
 }
 struct AuditReadback {
@@ -501,24 +551,28 @@ impl AuditReadback {
         }
     }
 }
-fn audit_previous(host:&crate::host::Host,owner:&Shadow,audit:&mut Audit,base:u64){
-    let _span=crate::timeline::span("stage59: verify both GPU CPU-owned spans before upload");
-    let n=(audit.prefix.len()+audit.tail.len()) as u64;
+fn audit_previous(host:&crate::host::Host,owner:&Shadow,audit:&mut Audit,base:u64,cards:&[(usize,usize)]){
+    let _span=crate::timeline::span("stage60: verify GPU contents outside announced ownership");
+    let extent=audit.expected.len() as u64;
+    let offsets=audit_ranges(base,extent,cards).unwrap_or_else(||stop("missing valid audit ownership map",base,extent));
+    let n=offsets.iter().map(|&(a,b)|(b-a) as u64).sum::<u64>();
+    // With no CPU-owned bytes there is nothing to compare.
+    if n==0{return;}
     let began=std::time::Instant::now();
+    // The producer map is fixed once established, so the complement
+    // size is fixed from the first check onward.
     let back=audit.readback.get_or_insert_with(||AuditReadback::new(host,n)
         .unwrap_or_else(||stop("audit readback allocation",base,n)));
-    let ranges=[(0,audit.prefix.as_slice()),(TAIL_CPU,audit.tail.as_slice())];
+    let ranges:Vec<(u64,&[u8])>=offsets.iter().map(|&(a,b)|(a as u64,&audit.expected[a..b])).collect();
     let mismatch=back.compare_ranges(host,&owner.buffer,&ranges);
     let checks=MIXED_STATS[2].fetch_add(1,Relaxed)+1;
     MIXED_STATS[4].fetch_add(began.elapsed().as_micros() as u64,Relaxed);
     if let Some(offset)=mismatch {
-        let region=if offset<TAIL_START{"prefix"}else{"tail"};
-        tracing::error!(checks,offset,address=format_args!("{:#x}",base+offset),region,"stage59 GPU CPU-owned span differs from submitted snapshot; ownership assumption failed");
+        tracing::error!(checks,offset,address=format_args!("{:#x}",base+offset),cards=?cards,"stage60 GPU bytes differ outside announced ownership");
         stop("unexpected GPU change outside announced ownership",base+offset,1);
     }
-    // Only count bytes as verified after a successful comparison.
     MIXED_STATS[3].fetch_add(n,Relaxed);
-    if checks<=4 || checks.is_power_of_two(){tracing::info!(checks,bytes=n,prefix=audit.prefix.len(),tail=audit.tail.len(),"stage59 both GPU CPU-owned spans verified before upload");}
+    if checks<=4 || checks.is_power_of_two(){tracing::info!(checks,bytes=n,spans=ranges.len(),"stage60 GPU complement verified before upload");}
 }
 pub(crate) fn gpu_write(at:u64,n:u64,source:&'static str) {
     if n==0{return;}
@@ -606,19 +660,21 @@ pub(crate) fn flush(host:&crate::host::Host){
     let Some(owner)=OWNER.get() else{return;};
     let _span=crate::timeline::span("stage55: send canonical graphics heap");
     let (base,len)=owner.span();
-    let (initial,pages)={let mut f=state();if checking(){verify(&mut f,base as usize,(base+len) as usize);}f.range_count=0;(f.initial.take(),std::mem::take(&mut f.pages))};
-    let mut sender=SEND.lock().unwrap_or_else(|e|e.into_inner());
-    if let Some(s)=sender.as_mut(){s.poll();}
+    let (initial,pages,cards)={let mut f=state();if checking(){verify(&mut f,base as usize,(base+len) as usize);}f.range_count=0;
+        let cards=if audit_on(){f.cards.clone()}else{Vec::new()};
+        (f.initial.take(),std::mem::take(&mut f.pages),cards)};
+    let mut send_guard=SEND.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(s)=send_guard.as_mut(){s.poll();}
     let mut audit=if audit_on(){Some(audit_lock())}else{None};
     // Sticky after the first mixed declaration: lists can be recorded
     // before submission or reused. Do not clear a per-recording bit and
     // accidentally miss a later execution. Even a no-upload boundary checks.
     if initial.is_none() && MIXED_USED.load(Acquire) && audit_on(){
         let model=audit.as_deref_mut().and_then(Option::as_mut).unwrap_or_else(||stop("missing submitted audit model",base,len));
-        audit_previous(host,owner,model,base);
+        audit_previous(host,owner,model,base,&cards);
     }
     if initial.is_none() && pages.is_empty(){return;}
-    let sender=sender.get_or_insert_with(||Sends{fence:unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap_or_else(|_|stop("create upload fence",0,0)),next:0,bytes:0,batches:VecDeque::new(),reusable:Vec::new()});
+    let sender=send_guard.get_or_insert_with(||Sends{fence:unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap_or_else(|_|stop("create upload fence",0,0)),next:0,bytes:0,batches:VecDeque::new(),reusable:Vec::new()});
     // Initial and updated copies are separate queue executions, so an
     // overlapping announcement can never race the initial fill on GPU.
     if let Some(upload)=initial{issue(host,&owner.buffer,sender,upload,len,vec![(0,0,len)]);}
@@ -630,20 +686,35 @@ pub(crate) fn flush(host:&crate::host::Host){
     sender.room(bytes);
     let Some((upload,data))=host.upload_buffer(bytes) else{stop("no upload storage",base,bytes);};
     let mut copies:Vec<(u64,u64,u64)>=Vec::new();let mut offset=0u64;
-    for (page,p) in pages {
-        for (a,b) in p.ranges {
+    let mut recycle=Vec::new();
+    for (page,mut p) in pages {
+        for &(a,b) in &p.ranges {
             let dst=(page*CHUNK+a) as u64;let count=(b-a) as u64;
             unsafe{std::ptr::copy_nonoverlapping(p.data.as_ptr().add(a),data.add(offset as usize),count as usize);}
             if let Some(model)=audit.as_deref_mut().and_then(Option::as_mut) {
-                audit_update(&mut model.prefix,0,dst,&p.data[a..b]);
-                audit_update(&mut model.tail,TAIL_CPU,dst,&p.data[a..b]);
+                audit_update(&mut model.expected,0,dst,&p.data[a..b]);
             }
             if let Some((d,s,n))=copies.last_mut() && *d+*n==dst && *s+*n==offset{*n+=count;}
             else{copies.push((dst,offset,count));}
             offset+=count;
         }
+        if recycle_on() && recycle.len()<RECYCLE_LIMIT {
+            // A pathological sparse page must not retain unbounded metadata.
+            if p.ranges.capacity()>256 {p.ranges=Vec::new();}else{p.ranges.clear();}
+            recycle.push(p);
+        }
     }
     issue(host,&owner.buffer,sender,upload,bytes,copies);
+    // Do not acquire FEED while holding SEND or AUDIT. Admission and
+    // producer operations use FEED and can themselves need AUDIT.
+    drop(audit);
+    drop(send_guard);
+    if !recycle.is_empty(){
+        let mut f=state();
+        let keep=recycle.len().min(RECYCLE_LIMIT-f.recycled.len());
+        RECYCLE_STATS[2].fetch_add(keep as u64,Relaxed);
+        f.recycled.extend(recycle.drain(..keep));
+    }
 }
 fn issue(host:&crate::host::Host,buffer:&ID3D12Resource,sender:&mut Sends,upload:ID3D12Resource,bytes:u64,copies:Vec<(u64,u64,u64)>){
         sender.room(bytes);
@@ -675,6 +746,14 @@ pub(crate) fn log(){if !enabled(){return;}
         let [declarations,cpu_declared,checks,verified_bytes,verify_us,full,tail]=MIXED_STATS.each_ref().map(|v|v.load(Relaxed));
         tracing::info!(declarations,full,tail,cpu_declared,checks,verified_bytes,verify_us,audit=audit_on(),"stage59 mixed UAV and dual-span GPU verification (cumulative)");
     }
+    if generalized_on(){
+        let [declarations,cpu_declared]=GENERALIZED_STATS.each_ref().map(|v|v.load(Relaxed));
+        tracing::info!(declarations,cpu_declared,"stage60 generalized sized UAV diagnostics (cumulative; not proven ownership)");
+    }
+    if recycle_on(){
+        let [reused,fresh,retained]=RECYCLE_STATS.each_ref().map(|v|v.load(Relaxed));
+        tracing::info!(reused,fresh,retained,cached=state().recycled.len(),"stage60 snapshot page recycling (cumulative)");
+    }
     if root_bounds_on() {
         let [checked,clipped,bytes_excluded]=ROOT_BOUNDS.each_ref().map(|v|v.load(Relaxed));
         tracing::info!(checked,clipped,bytes_excluded,"stage57 writable root UAV bounds (cumulative declared coverage, not bytes actually written)");
@@ -689,6 +768,38 @@ pub(crate) fn log(){if !enabled(){return;}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn stage60_dynamic_audit_ranges(){
+        let base=0x100000u64;
+        let cards=[(base as usize+48,base as usize+64),(base as usize+16,base as usize+32),(base as usize+24,base as usize+40)];
+        assert_eq!(audit_ranges(base,80,&cards),Some(vec![(0,16),(40,48),(64,80)]));
+        assert_eq!(declared_cpu_bytes(base,80,&cards,base+12,60),Some(20));
+        assert_eq!(declared_cpu_bytes(base,80,&cards,base+16,24),Some(0));
+        assert_eq!(declared_cpu_bytes(base,80,&cards,base+64,16),Some(16));
+        assert_eq!(declared_cpu_bytes(base,80,&cards,base+79,2),None);
+        assert_eq!(declared_cpu_bytes(base,80,&cards,base-1,2),None);
+        assert_eq!(declared_cpu_bytes(base,80,&cards,base,0),None);
+        assert_eq!(audit_ranges(base,80,&[]),None);
+        assert_eq!(audit_ranges(base,80,&[(base as usize+79,base as usize+81)]),None);
+        assert_eq!(audit_ranges(u64::MAX,1,&cards),None);
+    }
+    #[test] fn stage60_reported_partial_uav(){
+        let base=0x3df60000u64;
+        let cards=[((base+TAIL_START) as usize,(base+TAIL_CPU) as usize)];
+        assert_eq!(declared_cpu_bytes(base,SIZE,&cards,0x43a01e00,179424),Some(179424));
+        assert_eq!(declared_cpu_bytes(base,SIZE,&cards,base,SIZE),Some(SIZE-TAIL_GPU));
+        assert_eq!(declared_cpu_bytes(base,SIZE,&cards,base+TAIL_START,TAIL_GPU),Some(0));
+    }
+    #[test] fn stage60_recycled_page_only_exposes_new_ranges(){
+        let mut p=Page::new();
+        p.data.fill(0xf1);
+        insert(&mut p.ranges,0,CHUNK);
+        p.ranges.clear();
+        p.data[9..14].fill(0x27);
+        insert(&mut p.ranges,9,14);
+        let uploaded:Vec<_>=p.ranges.iter().flat_map(|&(a,b)|p.data[a..b].iter().copied()).collect();
+        assert_eq!(p.ranges,vec![(9,14)]);
+        assert_eq!(uploaded,vec![0x27;5]);
+    }
     #[test] fn stage59_exact_mixed_full_and_tail(){
         for base in [0x1170000u64,0xef80000,0x1aed0000,0x71000000] {
             let at=base+TAIL_START;let cards=[(at as usize,(at+TAIL_GPU) as usize)];

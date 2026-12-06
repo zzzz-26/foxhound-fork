@@ -1,0 +1,21 @@
+# Stage 60 — producer-map-driven audit and snapshot recycling
+
+Base: `607baf0f9a999f4882bfc13451f4b623f705f872`. Stage 59 stopped on a sized UAV at `0x43a01e00`, length 179424, inside the CPU-announced part of the fed heap. A descriptor's extent is possible write coverage, not proof of actual modification. Conversely, an unchanged readback at a boundary is not proof that every CPU read was coherent or that the shader never stored there.
+
+## Scope
+
+Inspired by the separation of producer announcements from shader view coverage in Larp's `heapfeed.rs` (`written`, `cards_own`, `send`). This is a Foxhound-specific implementation, not a wholesale import. No producer hook, queue ordering, descriptor extent, root clipping, or remap rule is removed. The underlying 174 MiB admission remains unchanged. Explicit copies, addressed writes and root UAVs retain their strict checks.
+
+- `VICTORY_STAGE60_UAV_AUDIT=1` is effective only with the `diagnostics` feature, `VICTORY_STAGE58_MIXED_UAV=1` and `VICTORY_STAGE58_GPU_AUDIT=1`. A valid, established ownership map and containment in the canonical heap are required. An arbitrary sized UAV overlapping the CPU complement can enter the **diagnostic** path; no permanent promotion of ownership is made. Out-of-bounds and unclassified accesses still reject.
+- The submitted-byte model now covers the full heap, with GPU readback of the actual complement of the normalized producer map. This handles multiple ranges, gaps and startup maps without fixed prefix/tail slices. Audit remains sticky across submissions and verifies the previous GPU state before publishing CPU announcements. A mismatch stops the run; it is not overwritten or silently merged. The diagnostic costs one full model (174 MiB for this heap) and up to 158 MiB readback for the observed map on each audited boundary. A test that reaches its final submission without another boundary does not verify that final submission. This is not a production or performance test.
+- `VICTORY_STAGE60_PAGE_REUSE=1` independently recycles up to 128 host-only 64 KiB snapshot pages (8 MiB payload plus bounded range metadata). Reuse happens after the bytes have been copied to independent D3D12 upload storage. The cleared exact range list prevents stale holes from being copied. No GPU upload resource or GPU fence ownership is changed. The extra retained host memory and allocation savings must be measured.
+
+## Validation
+
+Build from the fork's Windows environment. Start with `cargo test --locked -p victory-gpu --lib --features diagnostics stage60_ -- --nocapture`, then `cargo check --locked -p victory-gpu --features diagnostics` and `cargo check --locked -p victory-gpu`. Build/install the usual diagnostics executable. Use the Stage 60 audit configuration with the same saved scene and wait for at least several *successful* GPU complement verification messages after the generalized declaration. Continue through multiple frame flips; send the complete log and timeline if produced. Inspect both CPU and GPU diagnostic warnings and any visible defects. The patch should apply to the exact base, but was not compiled or executed on Windows in the preparation environment.
+
+Expected log messages: `stage60 sized UAV admitted for diagnostic verification; not an ownership proof`, `stage60 GPU complement verified before upload`, `stage60 snapshot page recycling (cumulative)`. A mismatch emits `stage60 GPU bytes differ outside announced ownership` and fails closed. Do not disable audit to work around a mismatch. On failure send the log; ordinary non-feed operation remains the fallback on a fresh launch (`VICTORY_STAGE55_HEAP_FEED=0`).
+
+## Next decision
+
+If the audit finds real changed bytes in the complement, classify their producer/consumer and build an ordered publication or dynamic ownership transition before using the feed in production. If no changes are observed across representative runs, that is useful evidence but not a proof of absence. A production port of Larp's direct staging and lifetime-driven generations requires a separate review of hook completeness, CPU visibility, ordering across queues and recorded-list resource lifetimes. No FPS claim is made for this stage.
