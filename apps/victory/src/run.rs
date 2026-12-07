@@ -4,6 +4,9 @@ mod heap_event_table;
 #[cfg(windows)]
 #[path = "run/heap_events.rs"]
 mod heap_events;
+#[cfg(windows)]
+#[path = "run/lifecycle_events.rs"]
+mod lifecycle_events;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -619,6 +622,7 @@ pub fn run(
     }));
     #[cfg(windows)]
     heap_events::heap_events(hash.as_str(), image.base(), image.info().size_of_image as usize);
+    lifecycle_events::install_lifecycle(hash.as_str(), image.base(), image.info().size_of_image as usize);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

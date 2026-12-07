@@ -32,7 +32,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -260,9 +260,65 @@ impl Pending {
         &self.key
     }
 
-    fn make(&self) { self.make_impl(false); }
+    fn make(&self) {
+        if stage63_on() { self.make_stock(None); } else { self.make_impl(false); }
+    }
 
-    fn make_worker(&self) { self.make_impl(true); }
+    fn make_worker(self: &Arc<Self>) {
+        if stage63_on() { self.make_stock(Some(self)); } else { self.make_impl(true); }
+    }
+
+    // Only unasked, ordinary graphics pipelines enter reclaimable stock.
+    // A first ask and all stock transitions share QUEUE; the immutable
+    // published result can still be borrowed by existing recording code.
+    fn make_stock(&self, owner: Option<&Arc<Self>>) {
+        let _making = self.make_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.made.get().is_some() { return; }
+        if owner.is_none() {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if q.promote_stock(self) {
+                drop(q);
+                self.completion.notify();
+                return;
+            }
+        }
+        if owner.is_some() && self.graphics.is_some() && !self.screen && !self.scene_input {
+            let room = stage63_room();
+            let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if self.discard_warm() && (!room || q.stock.len() >= stage63_limit()) {
+                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                STOCK_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        let began = Instant::now();
+        let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+        super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+        // Do not acquire the history or memory-policy locks under QUEUE.
+        let retain = owner.is_some() && self.graphics.is_some() && !self.screen
+            && stage63_room() && super::library::recently_used(&self.key, stage63_runs());
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(owner) = owner {
+            if made.is_some() && self.discard_warm() {
+                if retain && !STOCK_LOW.load(Ordering::Relaxed) && q.stock.len() < stage63_limit() {
+                    q.stock.push(Arc::downgrade(owner), made.expect("checked successful creation"));
+                    STOCK_HELD.fetch_add(1, Ordering::Relaxed);
+                    STOCK_PEAK.fetch_max(q.stock.len() as u64, Ordering::Relaxed);
+                } else {
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    STOCK_RELEASED.fetch_add(1, Ordering::Relaxed);
+                    drop(q);
+                    drop(made); // Driver destruction must not hold the queue lock.
+                }
+                return;
+            }
+        }
+        // Compute, screen/bake, requested graphics, and creation failures
+        // retain the old permanent publication contract.
+        let _ = self.made.set(made);
+        drop(q);
+        self.completion.notify();
+    }
 
     fn make_impl(&self, worker: bool) {
         if lazy_pso() {
@@ -305,6 +361,134 @@ impl Pending {
             self.completion.notify();
         }
     }
+}
+
+// Larp's drawn-pipeline residency idea, adapted to Foxhound's aged key
+// list. Unlike a permanently published warm PSO, this stock can be freed
+// after the commit guard trips. No raw COM pointers escape the stock.
+static STOCK_HELD: AtomicU64 = AtomicU64::new(0);
+static STOCK_PROMOTED: AtomicU64 = AtomicU64::new(0);
+static STOCK_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static STOCK_RELEASED: AtomicU64 = AtomicU64::new(0);
+static STOCK_EVICTED: AtomicU64 = AtomicU64::new(0);
+static STOCK_PEAK: AtomicU64 = AtomicU64::new(0);
+
+fn stage63_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE63_HOT_PSO"))
+        && !super::library::offline_warming()
+}
+
+fn stage63_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| std::env::var("VICTORY_STAGE63_HOT_LIMIT").ok()
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024).min(8192))
+}
+
+fn stage63_runs() -> u32 {
+    static RUNS: OnceLock<u32> = OnceLock::new();
+    *RUNS.get_or_init(|| std::env::var("VICTORY_STAGE63_HOT_RUNS").ok()
+        .and_then(|v| v.parse::<u32>().ok()).unwrap_or(2).clamp(1, 32))
+}
+
+fn stock_room(headroom: Option<(u64, u64)>, was_low: bool) -> bool {
+    // Reopen above a higher threshold so a fluctuating budget does not
+    // repeatedly discard and refill stock. Use current OS commit, not
+    // speculative pagefile growth. Unknown headroom fails closed.
+    headroom.is_some_and(|(commit, physical)| {
+        commit >= (if was_low { 5_u64 << 30 } else { 4_u64 << 30 })
+            && physical >= (if was_low { 1536_u64 << 20 } else { 1024_u64 << 20 })
+    })
+}
+
+static STOCK_LOW: AtomicBool = AtomicBool::new(false);
+fn stage63_room() -> bool {
+    let headroom = crate::residency::pipeline_stock_headroom();
+    let was_low = STOCK_LOW.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        |was| Some(!stock_room(headroom, was))).expect("update always returns Some");
+    let room = stock_room(headroom, was_low);
+    if was_low != !room {
+        let (commit, physical) = headroom.unwrap_or((0, 0));
+        tracing::info!(room, commit_mib = commit >> 20, physical_mib = physical >> 20,
+            "stage63 speculative pipeline pressure changed");
+    }
+    room
+}
+
+// Weak owner identity prevents address reuse until the entry is removed.
+// Generic payload permits lifetime/queue tests without a D3D12 device.
+struct WarmStock<T> { entries: Vec<(Weak<Pending>, T)> }
+impl<T> WarmStock<T> {
+    const fn new() -> Self { Self { entries: Vec::new() } }
+    fn len(&self) -> usize { self.entries.len() }
+    fn push(&mut self, p: Weak<Pending>, value: T) { self.entries.push((p, value)); }
+    fn take(&mut self, p: &Pending) -> Option<T> {
+        let at = self.entries.iter().position(|(owner, _)| std::ptr::eq(owner.as_ptr(), p))?;
+        Some(self.entries.swap_remove(at).1)
+    }
+    // Caller owns QUEUE, which serializes first use, worker publication,
+    // eviction, and requeue. Return payloads for destruction outside it.
+    fn evict(&mut self, pressure: bool) -> Vec<T> {
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if pressure || self.entries[i].0.strong_count() == 0 {
+                let (owner, value) = self.entries.swap_remove(i);
+                if let Some(p) = owner.upgrade() {
+                    debug_assert!(p.discard_warm());
+                    p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                }
+                removed.push(value);
+            } else { i += 1; }
+        }
+        removed
+    }
+}
+
+fn trim_stock() {
+    let pressure = !stage63_room();
+    let (removed, held) = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = q.stock.evict(pressure);
+        (removed, q.stock.len())
+    };
+    let n = removed.len() as u64;
+    drop(removed);
+    STOCK_EVICTED.fetch_add(n, Ordering::Relaxed);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let total = STOCK_HELD.load(Ordering::Relaxed) + STOCK_DEFERRED.load(Ordering::Relaxed)
+        + STOCK_RELEASED.load(Ordering::Relaxed) + STOCK_PROMOTED.load(Ordering::Relaxed)
+        + STOCK_EVICTED.load(Ordering::Relaxed);
+    if LAST.swap(total, Ordering::Relaxed) != total {
+        tracing::info!(held, peak = STOCK_PEAK.load(Ordering::Relaxed),
+            stocked = STOCK_HELD.load(Ordering::Relaxed), promoted = STOCK_PROMOTED.load(Ordering::Relaxed),
+            deferred = STOCK_DEFERRED.load(Ordering::Relaxed), released = STOCK_RELEASED.load(Ordering::Relaxed),
+            evicted = STOCK_EVICTED.load(Ordering::Relaxed), pressure, "stage63 hot pipeline stock");
+    }
+}
+
+fn start_stock_monitor() -> bool {
+    static RUNNING: OnceLock<bool> = OnceLock::new();
+    *RUNNING.get_or_init(|| {
+        tracing::info!(limit = stage63_limit(), recent_runs = stage63_runs(),
+            "stage63 hot pipeline stock enabled (4 GiB commit / 1 GiB physical floors)");
+        std::thread::Builder::new().name("victory-pso-stock".into()).spawn(|| {
+            use windows::Win32::System::Threading::*;
+            // SAFETY: only this maintenance thread's priority is changed.
+            unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                trim_stock();
+            }
+        }).map(|_| true).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "stage63 pipeline monitor unavailable; using host sweep");
+            false
+        })
+    })
+}
+
+pub(super) fn trim_stock_fallback() {
+    if stage63_on() && !start_stock_monitor() { trim_stock(); }
 }
 
 static RELEASED_WARM: AtomicU64 = AtomicU64::new(0);
@@ -674,7 +858,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) {
-        let first = if lazy_pso() {
+        let first = if stage63_on() {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let first = !p.used.swap(true, Ordering::Relaxed);
+            let promoted = first && q.promote_stock(p);
+            drop(q);
+            if promoted { p.completion.notify(); }
+            first
+        } else if lazy_pso() {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             !p.used.swap(true, Ordering::Relaxed)
         } else {
@@ -762,6 +953,15 @@ pub(crate) fn early(p: &Arc<Pending>) {
         return;
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+        if stage63_on() && p.graphics.is_some() && !p.screen && !p.scene_input {
+            let _ = start_stock_monitor();
+            // Explicit EARLY_ALL still permits bounded disk warming, within
+            // the pressure and stock guards. Otherwise skip stale history.
+            if !super::library::early_all() && !super::library::recently_used(&p.key, stage63_runs()) {
+                STOCK_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -921,6 +1121,7 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
+    stock: WarmStock<HostPipeline>,
 }
 
 impl Queue {
@@ -931,7 +1132,18 @@ impl Queue {
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
+            stock: WarmStock::new(),
         }
+    }
+
+    fn promote_stock(&mut self, p: &Pending) -> bool {
+        let Some(made) = self.stock.take(p) else { return false; };
+        // All Stage 63 publication shares this queue lock. Once published,
+        // it is never evicted: draw code borrows the immutable OnceLock.
+        debug_assert!(p.made.get().is_none());
+        let _ = p.made.set(Some(made));
+        STOCK_PROMOTED.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -1293,6 +1505,45 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn stage63_stock_pressure_hysteresis() {
+        let gib = 1_u64 << 30;
+        assert!(!stock_room(None, false));
+        assert!(!stock_room(Some((4*gib-1, 2*gib)), false));
+        assert!(!stock_room(Some((8*gib, gib-1)), false));
+        assert!(stock_room(Some((4*gib, gib)), false));
+        assert!(!stock_room(Some((4*gib, 2*gib)), true));
+        assert!(!stock_room(Some((5*gib, gib)), true));
+        assert!(stock_room(Some((5*gib, 2*gib)), true));
+    }
+
+    #[test]
+    fn stage63_stock_eviction_and_first_ask_requeue() {
+        let pending = || {
+            let mut p = Pending::new(Vec::new(), Some(Box::new(GraphicsState::default())));
+            p.screen = false;
+            p.scene_input = false;
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            Arc::new(p)
+        };
+        let a = pending(); let b = pending(); let expired = pending();
+        let mut stock = WarmStock::new();
+        stock.push(Arc::downgrade(&a), 1);
+        stock.push(Arc::downgrade(&b), 2);
+        stock.push(Arc::downgrade(&expired), 3);
+        drop(expired);
+        assert_eq!(stock.evict(false), vec![3]);
+        assert_eq!(stock.take(&a), Some(1));
+        a.used.store(true, Ordering::Relaxed);
+        assert_eq!(stock.evict(true), vec![2]);
+        assert_eq!(a.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(b.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&b, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &b));
+        assert_eq!(stock.len(), 0);
     }
 
     #[test]

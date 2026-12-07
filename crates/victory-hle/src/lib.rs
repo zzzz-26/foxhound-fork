@@ -165,3 +165,8 @@ mod tests {
 
 #[cfg(windows)]
 pub use victory_gpu::heapfeed_audit;
+
+#[cfg(windows)]
+pub use victory_gpu::lifecycle64;
+#[cfg(windows)]
+pub use victory_gpu::wc65;

@@ -15,6 +15,12 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+/// Current Windows commit and physical headroom, excluding possible future
+/// pagefile growth. Used only by speculative PSO workers and maintenance.
+pub(crate) fn pipeline_stock_headroom() -> Option<(u64, u64)> {
+    memory_status().map(|s| (s.ullAvailPageFile, s.ullAvailPhys))
+}
+
 /// What is left to commit, as the layer's decisions count it: what is left
 /// under the system's commit limit now, plus what its pagefiles may still
 /// grow by ([`commit_growth`]).

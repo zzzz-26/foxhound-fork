@@ -151,9 +151,13 @@ struct Feed {
     model:Option<Vec<u8>>,
     check_cursor:usize,
     range_count:usize,
+    // Observed descriptor coverage, not proven execution or ownership.
+    declared:Vec<(usize,usize)>,
+    named:Vec<crate::heapfeed_audit::Region>,
+    recent:VecDeque<Announcement>,
 }
 static FEED:Mutex<Feed>=Mutex::new(Feed{initial:None,pages:BTreeMap::new(),recycled:Vec::new(),cards:Vec::new(),cards_seen:false,
-    regions:Vec::new(),transient:None,model:None,check_cursor:0,range_count:0});
+    regions:Vec::new(),transient:None,model:None,check_cursor:0,range_count:0,declared:Vec::new(),named:Vec::new(),recent:VecDeque::new()});
 fn state()->std::sync::MutexGuard<'static,Feed>{ FEED.lock().unwrap_or_else(|e|e.into_inner()) }
 
 /// Called while the registered/loose/exact tables exclude overlapping
@@ -217,7 +221,9 @@ pub(crate) fn activate(shadow:Arc<Shadow>)->bool {
 /// Called after the title has produced the bytes, with exact-range hooks.
 /// One chunk allocated per touched 64 KiB, at most SIZE live pending bytes.
 /// Later overlapping announcements overwrite the same bytes in order.
-pub(crate) fn written(at:usize,n:usize) {
+pub(crate) fn written(at:usize,n:usize) { written_event(at,n,None); }
+pub(crate) fn written_event(at:usize,n:usize,event:Option<crate::heapfeed_audit::Event>) {
+    crate::wc65::cpu_access(at,n);
     if !restrict_submission() || n==0 {return;}
     // Take the lock even during initial admission if the announcement
     // overlaps the candidate being filled. Otherwise hot reject by bounds.
@@ -229,6 +235,10 @@ pub(crate) fn written(at:usize,n:usize) {
     let mut f=state();
     let base=START.load(Relaxed) as usize;
     let Some((a,b))=clipped(base as u64,END.load(Acquire),at as u64,n as u64) else {return;};
+    if observe_on() {
+        if f.recent.len()==256 { f.recent.pop_front(); }
+        f.recent.push_back(Announcement{a,b,event});
+    }
     let runs=outside(a,b,&f.cards);
     add(2,1);add(3,(b-a) as u64);
     let mut copied=0;
@@ -328,7 +338,11 @@ pub(crate) fn cards_own(ranges:&[(usize,usize)]) {
     f.cards=next;f.cards_seen=true;
 }
 pub(crate) fn regions(named:&[crate::heapfeed_audit::Region]) {
-    if enabled() && checking(){state().regions=normalize(&named.iter().map(|r|(r.from,r.to)).collect::<Vec<_>>());}
+    if enabled() && (checking() || observe_on()) {
+        let mut f=state();
+        if checking(){f.regions=normalize(&named.iter().map(|r|(r.from,r.to)).collect::<Vec<_>>());}
+        if observe_on(){f.named=named.iter().take(256).copied().collect();}
+    }
 }
 pub(crate) fn transient(range:(usize,usize)) {if enabled() && checking(){state().transient=Some(range);}}
 // Root UAVs have no title-supplied length. Their conventional backing-tail
@@ -403,6 +417,86 @@ fn generalized_on()->bool {
     cfg!(feature="diagnostics") && audit_on() && *ON.get_or_init(||crate::switch::on("VICTORY_STAGE60_UAV_AUDIT"))
 }
 static GENERALIZED_STATS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+// Stage 62: diagnostics only. A bounded subview is correlation evidence,
+// not a lifetime or proof of shader execution. Keep the producer map fixed;
+// retain exact observed GPU differences separately. Never silently discard
+// a conflicting CPU announcement or publish stale title bytes over them.
+const OBSERVED_LIMIT:usize=8<<20;
+const RUN_LIMIT:usize=32768;
+const VIEW_LIMIT:u64=4<<20;
+static OBSERVED:Mutex<Vec<(usize,usize)>>=Mutex::new(Vec::new()); // heap-relative
+static OBSERVED_STATS:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+fn observe_on()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    generalized_on() && *ON.get_or_init(||crate::switch::on("VICTORY_STAGE62_OBSERVED_WRITES"))
+}
+fn observed()->std::sync::MutexGuard<'static,Vec<(usize,usize)>> {
+    OBSERVED.lock().unwrap_or_else(|e|e.into_inner())
+}
+#[derive(Clone,Copy,Debug)]
+struct Announcement {a:usize,b:usize,event:Option<crate::heapfeed_audit::Event>}
+fn covered(ranges:&[(usize,usize)],a:usize,b:usize)->bool {
+    let i=ranges.partition_point(|&(_,hi)|hi<=a);
+    a<b && ranges.get(i).is_some_and(|&(lo,hi)|lo<=a && b<=hi)
+}
+fn intersects(ranges:&[(usize,usize)],a:usize,b:usize)->bool {
+    let i=ranges.partition_point(|&(_,hi)|hi<=a);
+    a<b && ranges.get(i).is_some_and(|&(lo,_)|lo<b)
+}
+// Merge bounded sorted intervals without quadratic insertion of scattered
+// GPU-written bytes. The result is exact: no page rounding or hole filling.
+fn union_observed(old:&[(usize,usize)],deltas:&[Delta])->Option<Vec<(usize,usize)>> {
+    let mut all=old.to_vec();
+    all.extend(deltas.iter().map(|d|(d.offset,d.offset+d.bytes.len())));
+    all.sort_unstable();
+    let mut merged:Vec<(usize,usize)>=Vec::new();
+    for (a,b) in all {
+        if let Some(last)=merged.last_mut() && a<=last.1 {last.1=last.1.max(b);}
+        else {merged.push((a,b));}
+    }
+    (merged.len()<=RUN_LIMIT && merged.iter().map(|(a,b)|b-a).sum::<usize>()<=OBSERVED_LIMIT).then_some(merged)
+}
+#[derive(Debug,PartialEq,Eq)]
+struct Delta {offset:usize,bytes:Vec<u8>}
+#[derive(Debug,PartialEq,Eq)]
+struct DeltaFailure {offset:usize,expected:u8,actual:u8,reason:&'static str}
+#[derive(Default,Debug,PartialEq,Eq)]
+struct DeltaScan {changes:Vec<Delta>,bytes:usize,first:Option<(usize,u8,u8)>,failure:Option<DeltaFailure>}
+impl DeltaScan {
+    fn collect(&mut self,src:usize,expected:&[u8],actual:&[u8],allowed:&[(usize,usize)]) {
+        debug_assert_eq!(expected.len(),actual.len());
+        // Skip equal chunks using slice equality, then capture exact runs.
+        for (i,(e,a)) in expected.chunks(4096).zip(actual.chunks(4096)).enumerate(){
+            if e==a {continue;}
+            let base=src+i*4096;let mut at=0;
+            while at<e.len(){
+                if e[at]==a[at]{at+=1;continue;}
+                let start=at;while at<e.len() && e[at]!=a[at]{at+=1;}
+                let lo=base+start;let hi=base+at;
+                self.first.get_or_insert((lo,e[start],a[start]));
+                let reason=if !covered(allowed,lo,hi){Some("outside observed bounded UAV coverage")}
+                    else if self.changes.len()>=RUN_LIMIT || self.bytes+(at-start)>OBSERVED_LIMIT{Some("diagnostic delta budget exceeded")}
+                    else {None};
+                if let Some(reason)=reason{self.failure=Some(DeltaFailure{offset:lo,expected:e[start],actual:a[start],reason});return;}
+                self.bytes+=at-start;
+                self.changes.push(Delta{offset:lo,bytes:a[start..at].to_vec()});
+            }
+        }
+    }
+}
+// An observed GPU change may have occurred in a CPU-visible allocation.
+// Do not infer that a later CPU write is expendable, even if it resembles
+// a stale snapshot. Only identical bytes are safe to re-upload here.
+fn conflict(ranges:&[(usize,usize)],expected:&[u8],at:usize,bytes:&[u8])->Option<usize>{
+    let end=at.checked_add(bytes.len())?;
+    let first=ranges.partition_point(|&(_,hi)|hi<=at);
+    for &(a,b) in &ranges[first..]{
+        if a>=end{break;}
+        let lo=a.max(at);let hi=b.min(end);
+        if let Some(i)=expected[lo..hi].iter().zip(&bytes[lo-at..hi-at]).position(|(e,a)|e!=a){return Some(lo+i);}
+    }
+    None
+}
 // Return heap-relative CPU-owned intervals for any valid map, not just the
 // original frame-heaps layout. Normalize the producer ranges before subtraction.
 fn audit_ranges(base:u64,extent:u64,cards:&[(usize,usize)])->Option<Vec<(usize,usize)>> {
@@ -451,6 +545,11 @@ pub(crate) fn mixed_uav(at:u64,n:u64)->bool {
             }
             bytes
         } else{return false;};
+    if observe_on() && view.is_none() && n<=VIEW_LIMIT {
+        // Never use the full/tail declarations as blanket permission.
+        insert(&mut f.declared,(at-base) as usize,(at-base+n) as usize);
+        if f.declared.len()>4096 {stop("bounded UAV census metadata limit",at,n);}
+    }
     let count=MIXED_STATS[0].fetch_add(1,Relaxed)+1;
     MIXED_STATS[1].fetch_add(cpu_bytes,Relaxed);
     if let Some(view)=view{
@@ -501,7 +600,11 @@ impl AuditReadback {
     // Only called on the ordered submit path, with no other feed upload
     // between this comparison and publication. Buffers decay to COMMON
     // after the preceding ExecuteCommandLists, as for normal feed uploads.
+    #[cfg(test)]
     fn compare_ranges(&mut self,host:&crate::host::Host,owner:&ID3D12Resource,ranges:&[(u64,&[u8])])->Option<u64>{
+        self.compare_collect(host,owner,ranges,None)
+    }
+    fn compare_collect(&mut self,host:&crate::host::Host,owner:&ID3D12Resource,ranges:&[(u64,&[u8])],mut scan:Option<(&mut DeltaScan,&[(usize,usize)])>)->Option<u64>{
         // Pack disjoint source ranges contiguously into one readback buffer.
         // The caller supplies a buffer large enough for their total size.
         let n=ranges.iter().map(|(_,b)|b.len() as u64).sum::<u64>();
@@ -541,8 +644,11 @@ impl AuditReadback {
             for &(src,expected) in ranges {
                 let part=&actual[cursor..cursor+expected.len()];
                 if part!=expected {
-                    mismatch=part.iter().zip(expected).position(|(a,b)|a!=b).map(|i|src+i as u64);
-                    break;
+                    if mismatch.is_none(){mismatch=part.iter().zip(expected).position(|(a,b)|a!=b).map(|i|src+i as u64);}
+                    if let Some((scan,allowed))=scan.as_mut(){
+                        scan.collect(src as usize,expected,part,allowed);
+                        if scan.failure.is_some(){break;}
+                    } else {break;}
                 }
                 cursor+=expected.len();
             }
@@ -551,7 +657,7 @@ impl AuditReadback {
         }
     }
 }
-fn audit_previous(host:&crate::host::Host,owner:&Shadow,audit:&mut Audit,base:u64,cards:&[(usize,usize)]){
+fn audit_previous(host:&crate::host::Host,owner:&Shadow,audit:&mut Audit,base:u64,cards:&[(usize,usize)],declared:&[(usize,usize)],named:&[crate::heapfeed_audit::Region],recent:&VecDeque<Announcement>){
     let _span=crate::timeline::span("stage60: verify GPU contents outside announced ownership");
     let extent=audit.expected.len() as u64;
     let offsets=audit_ranges(base,extent,cards).unwrap_or_else(||stop("missing valid audit ownership map",base,extent));
@@ -564,12 +670,44 @@ fn audit_previous(host:&crate::host::Host,owner:&Shadow,audit:&mut Audit,base:u6
     let back=audit.readback.get_or_insert_with(||AuditReadback::new(host,n)
         .unwrap_or_else(||stop("audit readback allocation",base,n)));
     let ranges:Vec<(u64,&[u8])>=offsets.iter().map(|&(a,b)|(a as u64,&audit.expected[a..b])).collect();
-    let mismatch=back.compare_ranges(host,&owner.buffer,&ranges);
+    let mut scan=DeltaScan::default();
+    let mismatch=back.compare_collect(host,&owner.buffer,&ranges,observe_on().then_some((&mut scan,declared)));
+    // Repeat only a mismatch that could be retained. Stable GPU bytes are
+    // necessary, not sufficient, evidence: producer attribution remains
+    // unproved and native CPU loads need not pass through our hooks.
+    if mismatch.is_some() && observe_on() && scan.failure.is_none(){
+        let mut second=DeltaScan::default();
+        let again=back.compare_collect(host,&owner.buffer,&ranges,Some((&mut second,declared)));
+        if again!=mismatch || scan!=second{stop("unstable GPU audit readback",base+mismatch.unwrap(),1);}
+    }
     let checks=MIXED_STATS[2].fetch_add(1,Relaxed)+1;
     MIXED_STATS[4].fetch_add(began.elapsed().as_micros() as u64,Relaxed);
     if let Some(offset)=mismatch {
-        tracing::error!(checks,offset,address=format_args!("{:#x}",base+offset),cards=?cards,"stage60 GPU bytes differ outside announced ownership");
-        stop("unexpected GPU change outside announced ownership",base+offset,1);
+        if !observe_on(){
+            tracing::error!(checks,offset,address=format_args!("{:#x}",base+offset),cards=?cards,"stage60 GPU bytes differ outside announced ownership");
+            stop("unexpected GPU change outside announced ownership",base+offset,1);
+        }
+        let absolute=(base+offset) as usize;
+        let region=named.iter().find(|r|r.from<=absolute && absolute<r.to).map(|r|r.name);
+        let events:Vec<_>=recent.iter().rev().filter(|e|e.a<=absolute && absolute<e.b).take(8).map(|e|(e.a,e.b,e.event)).collect();
+        if let Some(failure)=scan.failure.as_ref(){
+            tracing::error!(checks,?failure,?region,?events,"stage62 unexpected GPU delta rejected");
+            stop(failure.reason,base+failure.offset as u64,1);
+        }
+        let next=union_observed(&observed(),&scan.changes).unwrap_or_else(||stop("observed GPU delta ledger budget",base+offset,1));
+        // Refresh the submitted model from the fenced, stable GPU bytes.
+        // Do not write guest memory and do not expand the producer map.
+        for d in &scan.changes {audit.expected[d.offset..d.offset+d.bytes.len()].copy_from_slice(&d.bytes);}
+        let total=next.iter().map(|(a,b)|b-a).sum::<usize>();
+        let runs=next.len();
+        *observed()=next;
+        OBSERVED_STATS[0].fetch_add(1,Relaxed);
+        OBSERVED_STATS[1].fetch_add(scan.bytes as u64,Relaxed);
+        OBSERVED_STATS[2].store(total as u64,Relaxed);
+        tracing::warn!(checks,offset,address=format_args!("{:#x}",base+offset),first=?scan.first,?region,?events,changed=scan.bytes,changed_runs=scan.changes.len(),observed_bytes=total,observed_runs=runs,
+            "stage62 stable GPU delta retained for diagnostic trial; ownership and native CPU reads unproved");
+        return; // A mismatch is not a successful verification.
+
     }
     MIXED_STATS[3].fetch_add(n,Relaxed);
     if checks<=4 || checks.is_power_of_two(){tracing::info!(checks,bytes=n,spans=ranges.len(),"stage60 GPU complement verified before upload");}
@@ -594,6 +732,7 @@ pub(crate) fn gpu_write(at:u64,n:u64,source:&'static str) {
     add(7,n);
 }
 pub(crate) fn cpu_read(at:u64,n:u64) {
+    crate::wc65::cpu_access(at as usize,n as usize);
     if !overlaps(at,n){return;}
     let f=state();let end=at.saturating_add(n);
     // Until the ownership map is established gpu_write refuses all writes,
@@ -602,10 +741,16 @@ pub(crate) fn cpu_read(at:u64,n:u64) {
     if !f.cards_seen || f.cards.iter().any(|&(a,b)|(a as u64)<end && at<(b as u64)) {
         stop("CPU read of GPU-owned or unclassified feed bytes",at,n);
     }
+    if observe_on(){
+        let base=START.load(Relaxed);
+        if let Some((a,b))=clipped(base,END.load(Acquire),at,n) && intersects(&observed(),a-base as usize,b-base as usize){
+            stop("stage62 explicit CPU access to observed GPU delta",at,n);
+        }
+    }
 }
 pub(crate) fn cpu_write(at:u64,n:u64){cpu_read(at,n);}
 
-struct Batch {number:u64,bytes:u64,_upload:Vec<ID3D12Resource>,_list:ID3D12GraphicsCommandList,_allocator:ID3D12CommandAllocator}
+struct Batch {number:u64,bytes:u64,_target:ID3D12Resource,_upload:Vec<ID3D12Resource>,_list:ID3D12GraphicsCommandList,_allocator:ID3D12CommandAllocator}
 struct Sends {fence:ID3D12Fence,next:u64,bytes:u64,batches:VecDeque<Batch>, reusable:Vec<(ID3D12CommandAllocator,ID3D12GraphicsCommandList)>}
 static SEND:Mutex<Option<Sends>>=Mutex::new(None);
 impl Sends {
@@ -657,12 +802,27 @@ fn verify(f:&mut Feed,base:usize,end:usize){
 /// call gives buffer COMMON decay between the upload and the render lists.
 /// Never publish this work to an independently scheduled sender.
 pub(crate) fn flush(host:&crate::host::Host){
+    // The standalone trial shares the fence-retired upload sender, not
+    // the canonical ownership map. Even with no global feed, send initial
+    // snapshots ahead of the first dependent direct-queue execution.
+    if crate::wc65::native_on(){
+        let pending=crate::wc65::take_uploads();
+        let mut guard=SEND.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(sender)=guard.as_mut(){sender.poll();}
+        if !pending.is_empty(){
+            let sender=guard.get_or_insert_with(||Sends{fence:unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap_or_else(|_|crate::wc65::stop("create initial upload fence",0,0)),next:0,bytes:0,batches:VecDeque::new(),reusable:Vec::new()});
+            for (target,upload,n) in pending{
+                issue(host,&target,sender,upload,n,vec![(0,0,n)]);crate::wc65::uploaded(n);
+            }
+        }
+    }
     let Some(owner)=OWNER.get() else{return;};
     let _span=crate::timeline::span("stage55: send canonical graphics heap");
     let (base,len)=owner.span();
-    let (initial,pages,cards)={let mut f=state();if checking(){verify(&mut f,base as usize,(base+len) as usize);}f.range_count=0;
+    let (initial,pages,cards,declared,named,recent)={let mut f=state();if checking(){verify(&mut f,base as usize,(base+len) as usize);}f.range_count=0;
         let cards=if audit_on(){f.cards.clone()}else{Vec::new()};
-        (f.initial.take(),std::mem::take(&mut f.pages),cards)};
+        let (declared,named,recent)=if observe_on(){(f.declared.clone(),f.named.clone(),f.recent.clone())}else{(Vec::new(),Vec::new(),VecDeque::new())};
+        (f.initial.take(),std::mem::take(&mut f.pages),cards,declared,named,recent)};
     let mut send_guard=SEND.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(s)=send_guard.as_mut(){s.poll();}
     let mut audit=if audit_on(){Some(audit_lock())}else{None};
@@ -671,7 +831,23 @@ pub(crate) fn flush(host:&crate::host::Host){
     // accidentally miss a later execution. Even a no-upload boundary checks.
     if initial.is_none() && MIXED_USED.load(Acquire) && audit_on(){
         let model=audit.as_deref_mut().and_then(Option::as_mut).unwrap_or_else(||stop("missing submitted audit model",base,len));
-        audit_previous(host,owner,model,base,&cards);
+        audit_previous(host,owner,model,base,&cards,&declared,&named,&recent);
+        if observe_on(){
+            let dirty=observed();
+            // Preflight ALL pending snapshots before any copy is recorded.
+            for (&page,p) in &pages {
+                for &(a,b) in &p.ranges {
+                    let dst=page*CHUNK+a;
+                    if let Some(at)=conflict(&dirty,&model.expected,dst,&p.data[a..b]){
+                        OBSERVED_STATS[3].fetch_add(1,Relaxed);
+                        let absolute=base as usize+at;
+                        let events:Vec<_>=recent.iter().rev().filter(|e|e.a<=absolute && absolute<e.b).take(8).map(|e|(e.a,e.b,e.event)).collect();
+                        tracing::error!(address=format_args!("{absolute:#x}"),gpu=model.expected[at],cpu=p.data[a+at-dst],?events,"stage62 CPU snapshot conflicts with observed GPU bytes; no upload issued");
+                        stop("stage62 ambiguous CPU/GPU write ordering",absolute as u64,1);
+                    }
+                }
+            }
+        }
     }
     if initial.is_none() && pages.is_empty(){return;}
     let sender=send_guard.get_or_insert_with(||Sends{fence:unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap_or_else(|_|stop("create upload fence",0,0)),next:0,bytes:0,batches:VecDeque::new(),reusable:Vec::new()});
@@ -734,7 +910,7 @@ fn issue(host:&crate::host::Host,buffer:&ID3D12Resource,sender:&mut Sends,upload
             host.queue().ExecuteCommandLists(&[Some(command)]);
         }
         sender.next+=1;let number=sender.next;sender.bytes+=bytes;
-        sender.batches.push_back(Batch{number,bytes,_upload:vec![upload],_list:list,_allocator:allocator});
+        sender.batches.push_back(Batch{number,bytes,_target:buffer.clone(),_upload:vec![upload],_list:list,_allocator:allocator});
         unsafe{host.queue().Signal(&sender.fence,number)}.unwrap_or_else(|_|stop("signal upload fence",0,0));
         add(13,bytes);add(14,copies.len() as u64);add(15,1);
 }
@@ -749,6 +925,10 @@ pub(crate) fn log(){if !enabled(){return;}
     if generalized_on(){
         let [declarations,cpu_declared]=GENERALIZED_STATS.each_ref().map(|v|v.load(Relaxed));
         tracing::info!(declarations,cpu_declared,"stage60 generalized sized UAV diagnostics (cumulative; not proven ownership)");
+    }
+    if observe_on(){
+        let [mismatch_checks,changed_bytes,observed_bytes,conflicts]=OBSERVED_STATS.each_ref().map(|v|v.load(Relaxed));
+        tracing::info!(mismatch_checks,changed_bytes,observed_bytes,conflicts,"stage62 observed GPU deltas (diagnostic; not ownership proof)");
     }
     if recycle_on(){
         let [reused,fresh,retained]=RECYCLE_STATS.each_ref().map(|v|v.load(Relaxed));
@@ -768,6 +948,33 @@ pub(crate) fn log(){if !enabled(){return;}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn stage62_exact_deltas_and_conflict(){
+        let e=[1;16];let mut a=e;a[2..5].fill(7);a[8]=9;
+        let mut scan=DeltaScan::default();scan.collect(100,&e,&a,&[(100,116)]);
+        assert_eq!(scan.first,Some((102,1,7)));assert_eq!(scan.bytes,4);assert!(scan.failure.is_none());
+        let ranges=union_observed(&[(101,103)],&scan.changes).unwrap();
+        assert_eq!(ranges,vec![(101,105),(108,109)]);
+        let mut model=vec![1;116];for d in &scan.changes {model[d.offset..d.offset+d.bytes.len()].copy_from_slice(&d.bytes);}
+        assert_eq!(conflict(&ranges,&model,102,&[7,7,7]),None);
+        assert_eq!(conflict(&ranges,&model,103,&[1,1]),Some(103));
+        assert_eq!(conflict(&ranges,&model,105,&[8,8,8]),None);
+        assert!(intersects(&ranges,104,106));assert!(!intersects(&ranges,105,108));
+    }
+    #[test] fn stage62_rejects_unknown_delta_and_preserves_holes(){
+        let e=[0;16];let mut a=e;a[2]=1;a[4]=1;
+        let mut scan=DeltaScan::default();scan.collect(0,&e,&a,&[(2,3)]);
+        assert_eq!(scan.failure.as_ref().unwrap().offset,4);
+        let mut scan=DeltaScan::default();scan.collect(0,&e,&a,&[(2,5)]);
+        assert_eq!(union_observed(&[],&scan.changes),Some(vec![(2,3),(4,5)]));
+        assert_eq!(conflict(&[(2,3),(4,5)],&a,3,&[9]),None);
+    }
+    #[test] fn stage62_reported_view_and_chunk_boundary(){
+        let base=0x3f960000usize;let start=0x45222980usize-base;let bad=0x4523c490usize-base;
+        assert!(covered(&[(start,start+181984)],bad,bad+1));
+        let e=vec![0;8192];let mut a=e.clone();a[4095..4098].fill(5);
+        let mut scan=DeltaScan::default();scan.collect(start,&e,&a,&[(start,start+8192)]);
+        assert_eq!(scan.bytes,3);assert_eq!(union_observed(&[],&scan.changes),Some(vec![(start+4095,start+4098)]));
+    }
     #[test] fn stage60_dynamic_audit_ranges(){
         let base=0x100000u64;
         let cards=[(base as usize+48,base as usize+64),(base as usize+16,base as usize+32),(base as usize+24,base as usize+40)];

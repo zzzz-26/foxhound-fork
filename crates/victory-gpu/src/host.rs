@@ -5601,7 +5601,7 @@ fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).
-    !crate::heapfeed::restrict_submission() && crate::asked_for!("VICTORY_SUBMIT_SPLIT")
+    !crate::heapfeed::restrict_submission() && !crate::wc65::native_on() && crate::asked_for!("VICTORY_SUBMIT_SPLIT")
         && relay_exact()
         && relay_copy()
         && send::own()
@@ -14686,6 +14686,8 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    crate::wc65::reject_native(src as usize,len);
+    if title_dst{crate::wc65::reject_native(dst as usize,len);}
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -14907,6 +14909,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    crate::wc65::reject_native(src as usize,len);
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.

@@ -262,7 +262,7 @@ fn collect_runs(first: usize, last: usize, word: impl Fn(usize) -> u64) -> Optio
 pub fn written(address: usize, len: usize, event: Event) {
     if !on() { return; }
     #[cfg(windows)]
-    crate::heapfeed::written(address,len);
+    crate::heapfeed::written_event(address,len,Some(event));
     if hints_on() { hint(address, len); }
     if audit_counts() { SHARD.with(|&i| state().shard(i).announcement(address,len,event)); }
 }

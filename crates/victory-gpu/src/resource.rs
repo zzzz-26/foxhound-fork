@@ -1882,6 +1882,22 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Exclude already registered texture aliases for Stage65 admission. Keep
+/// the returned guard through publication; texture creation checks the same
+/// ownership ledger while holding this table. An unknown WC footprint is
+/// conservatively treated as a possible overlap.
+#[cfg(windows)]
+pub(crate) fn stage65_texture_guard(a:u64,b:u64)->Option<std::sync::MutexGuard<'static,std::collections::BTreeSet<usize>>>{
+    let all=textures_now()?;
+    for &at in all.iter(){
+        let r=resource(at as This);let start=r.data() as u64;
+        if start>=b{continue;}
+        if let Some(n)=footprint(&r.desc).map(|f|f.size){if a<start.saturating_add(n){return None;}}
+        else if crate::lifecycle64::wc_intersects(start as usize,1){return None;}
+    }
+    Some(all)
+}
+
 /// [`textures`], or None while another thread holds the table.
 #[cfg(windows)]
 fn textures_now() -> Option<std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>>> {
@@ -4893,7 +4909,15 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        textures().insert(at);
+        {
+            let mut all=textures();
+            if crate::wc65::native_on(){
+                let start=resource.data() as u64;
+                let n=footprint(&desc).map_or(1,|f|f.size);
+                if crate::wc65::overlap(start,n){crate::wc65::stop("texture overlaps native WC buffer",start,n);}
+            }
+            all.insert(at);
+        }
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

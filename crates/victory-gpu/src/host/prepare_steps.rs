@@ -100,6 +100,7 @@ impl HostList {
                 }
                 Step::Placed(p) => {
                     crate::heapfeed::cpu_read(p.src as u64,p.len as u64);
+                    crate::wc65::cpu_access(p.dst,p.len);
                     if crate::heapfeed::overlaps(p.dst as u64,p.len as u64){crate::heapfeed::stop("pre-recorded mirrored copy into feed",p.dst as u64,p.len as u64);}
                     let started = std::time::Instant::now();
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {

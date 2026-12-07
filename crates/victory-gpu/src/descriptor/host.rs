@@ -2626,6 +2626,7 @@ fn view_home(
     start: u64,
     len: u64,
     (stride, raw, format): (u32, bool, u32),
+    read_only: bool,
 ) -> std::sync::Arc<crate::shadow::Shadow> {
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
         return shadow;
@@ -2637,8 +2638,52 @@ fn view_home(
     if !off_elements(offset, stride, raw, element) {
         return shadow;
     }
+    // Stage 61: keep the single canonical allocation for supported typed SRVs.
+    // No overlapping resources or private CPU mirrors. Never admit a UAV here.
+    if shadow.fed() && read_only && stage61_byte_span(&shadow, start, len, (stride, raw, format)).is_some()
+        && host().is_some_and(|h| crate::byteviews::supported(&h.device))
+    {
+        return shadow;
+    }
+    if crate::heapfeed::overlaps(start, len) {
+        tracing::error!(start=format_args!("{start:#x}"), len, offset, stride, raw, format, read_only,
+            "stage61 unsupported canonical view shape; exact mirror remains forbidden");
+    }
     crate::shadow::exact(start, len).unwrap_or(shadow)
 }
+
+// Restrict the experiment to the 12-byte typed SRV family and 16-byte
+// starts, so both the typed view and its raw twin can address exactly the
+// same bytes without a vendor-specific descriptor rewrite. The API itself
+// allows 4-byte alignment for this family, but the raw twin requires 16.
+fn stage61_span(offset: u64, len: u64, width: u64, (stride, raw, format): (u32, bool, u32)) -> Option<(u64, u32)> {
+    if stride != 0 || raw || !matches!(format, 6..=8) || len == 0
+        || !offset.is_multiple_of(16) || offset.is_multiple_of(12)
+        || !len.is_multiple_of(12) || offset.checked_add(len)? > width
+    { return None; }
+    Some((offset / 4, u32::try_from(len / 4).ok()?))
+}
+fn stage61_byte_span(shadow: &crate::shadow::Shadow, start: u64, len: u64, kind: (u32, bool, u32)) -> Option<(u64, u32)> {
+    if !shadow.fed() || crate::heapfeed::holding(start, len).is_none() { return None; }
+    shadow.offset_in(start)?;
+    stage61_span(shadow.offset(start), len, shadow.width(), kind)
+}
+
+#[test]
+fn stage61_typed_span() {
+    // Stage 60 heap base 0x1eb60000, rejected view 0x20334c00.
+    let at = 0x20334c00 - 0x1eb60000;
+    assert_eq!(stage61_span(at, 624, 174 << 20, (0, false, 6)), Some((at / 4, 156)));
+    assert!(stage61_span(at, 624, at + 623, (0, false, 6)).is_none());
+    assert!(stage61_span(at + 4, 624, 174 << 20, (0, false, 6)).is_none());
+    assert!(stage61_span(at, 623, 174 << 20, (0, false, 6)).is_none());
+    assert!(stage61_span(at, 624, 174 << 20, (0, true, 6)).is_none());
+    assert!(stage61_span(at, 624, 174 << 20, (12, false, 6)).is_none());
+    assert!(stage61_span(at, 624, 174 << 20, (0, false, 2)).is_none());
+    assert!(stage61_span(48, 624, 174 << 20, (0, false, 6)).is_none());
+    assert!(stage61_span(u64::MAX - 15, 624, u64::MAX, (0, false, 6)).is_none());
+}
+
 
 /// For device-removed reports: what the slots of the title's view heap that
 /// the words of user data may name hold now ([`crate::host::indirects`]).
@@ -6343,7 +6388,7 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         && bounded_view_span(base, width, address, len, kind)
     {
         let shadow = crate::shadow::find_bounded_view(base, width, address, len)?;
-        return Some((view_home(shadow, address, len, kind), address, len));
+        return Some((view_home(shadow, address, len, kind, true), address, len));
     }
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
@@ -6352,10 +6397,10 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::find(base, width)
     {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
+        return Some((view_home(shadow, address, len, view_elements(view)?, matches!(view, View::Shader(..) | View::Placed(false, ..))), address, len));
     }
     let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+    Some((view_home(shadow, address, len, view_elements(view)?, matches!(view, View::Shader(..) | View::Placed(false, ..))), address, len))
 }
 
 /// Preserve evidence of the title's original descriptor shape, rather
@@ -6536,7 +6581,41 @@ fn buffer_srv(
     } else { crate::shadow::find(address, len)? };
     let mut offset = shadow.offset(if bounded { start } else { address });
     if bounded { own.FirstElement = 0; }
-    let home = view_home(shadow.clone(), start, bytes, kind);
+    let home = view_home(shadow.clone(), start, bytes, kind, true);
+    if view_bytes() && std::sync::Arc::ptr_eq(&home, &shadow)
+        && let Some((first, count)) = stage61_byte_span(&shadow, start, bytes, kind)
+        && let Some(h) = host()
+        && crate::byteviews::supported(&h.device)
+    {
+        // FirstElement is not representable on the owner's 12-byte grid.
+        // Use byte offsets directly, retaining its exact format and extent.
+        let mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if !crate::byteviews::srv(&h.device, &shadow.buffer, desc.Format, mapping,
+            shadow.offset(start), bytes, at)
+        {
+            crate::heapfeed::stop("stage61 byte-offset typed SRV refused", start, bytes);
+        }
+        if let Some(twin) = twin {
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: mapping,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first, NumElements: count, StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                } },
+            };
+            // SAFETY: the range and 16-byte alignment were checked above.
+            unsafe { h.device.CreateShaderResourceView(&shadow.buffer, Some(&raw), twin) };
+        }
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(start=format_args!("{start:#x}"), bytes, format=kind.2, count=n,
+                "stage61 canonical typed byte-offset SRV created");
+        }
+        return Some(Some(shadow.buffer.clone()));
+    }
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -6652,7 +6731,7 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, false);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.

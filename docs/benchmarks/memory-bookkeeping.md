@@ -39,3 +39,6 @@ cargo check -p victory-gpu --features diagnostics --offline
 ```
 
 Raw measurements: `docs/benchmarks/memory-bookkeeping-{1,2,3}.csv`. All 18 focused tests passed (four range, five pool, nine relay); diagnostics compilation passed. Synthetic ignored unit benchmarks are separate from the standalone measurements above.
+
+### Stage 65 experimental ownership boundary
+See `stage65-standalone-wc.md`. Standalone WC admission is separate from the whole-heap feed; guest CPU memory is still committed and there is no measured Stage 65 RAM or FPS result yet. Free-time decommit is tested independently of native backing.

@@ -1251,9 +1251,21 @@ fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
 /// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,
 /// requested before or not, so that the driver's own cache holds it for
 /// later runs.
-pub(crate) fn wanted_early(key: &str) -> bool {
+pub(super) fn early_all() -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
-    if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
+    *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1"))
+}
+
+pub(super) fn offline_warming() -> bool { WARMING.load(Ordering::Relaxed) }
+
+/// Only actual requests from recent runs qualify; EARLY_ALL is not usage.
+pub(super) fn recently_used(key: &str, runs: u32) -> bool {
+    used().as_ref().is_some_and(|s| s.keys.get(key).is_some_and(|&at|
+        s.run.saturating_sub(at) <= runs))
+}
+
+pub(crate) fn wanted_early(key: &str) -> bool {
+    if early_all() {
         return true;
     }
     used().as_ref().is_some_and(|s| s.keys.contains_key(key))

@@ -1282,6 +1282,7 @@ pub(crate) mod samplers;
 /// has loaded for a while (`library::trim`); called by the host's sweep.
 #[cfg(windows)]
 pub(crate) fn trim_library() {
+    make::trim_stock_fallback();
     library::trim();
 }
 

@@ -4106,6 +4106,7 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    crate::lifecycle64::invalidate(at,len);
     crate::heapfeed::written(at,len);
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
@@ -4498,6 +4499,7 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 }
 
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::wc65::cpu_access(at,len);
     crate::texback::remapped(at, len);
     // (`VICTORY_STREAM_BOUND`: a texture whose memory was mapped anew ends no stream.)
     crate::texture::live_freed(at, len);
@@ -4510,6 +4512,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::wc65::cpu_access(at,len);
     crate::texback::remapped(at, len);
     crate::texture::live_freed(at, len);
     let mut g = title_memory_changed(at, len);
@@ -4536,6 +4539,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::wc65::cpu_access(at,if len==0{crate::lifecycle64::whole_wc_len(at)}else{len});
     crate::shadow::write_combined_freed(at, len);
     // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream; a
     // whole allocation, no length, to the end found before it goes.)

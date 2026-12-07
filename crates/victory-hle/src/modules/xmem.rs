@@ -276,6 +276,8 @@ pub extern "system" fn XMemVirtualAlloc(
             0
         },
     };
+    let demand_wc = base.is_null() && size != 0 && size <= (4usize << 30) && size % 4096 == 0
+        && victory_gpu::lifecycle64::wants_reserve(kind, flags, protect);
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -300,6 +302,7 @@ pub extern "system" fn XMemVirtualAlloc(
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    if demand_wc { kind &= !MEM_COMMIT; }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -423,6 +426,9 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    if !at.is_null() && demand_wc {
+        victory_gpu::lifecycle64::reserved(at as usize, size, protect);
+    }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
@@ -446,7 +452,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     big_call(format_args!("valloc:{kind:x}:{:x}", base as usize), at as usize, size);
-    if !at.is_null() && kind & MEM_COMMIT != 0 {
+    if !at.is_null() && (kind & MEM_COMMIT != 0 || demand_wc) {
         TITLE_COMMITTED.fetch_add(size, Ordering::Relaxed);
     }
     at
@@ -3770,6 +3776,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         // SAFETY: the title's own arguments.
         let freed = unsafe { VirtualFree(address, size, kind) };
         if freed == 0 { refused("free"); }
+        if freed != 0 && size == 0 && kind == MEM_RELEASE {
+            victory_gpu::lifecycle64::reservation_freed(address as usize);
+        }
         freed
     };
     if changes { victory_gpu::free_guest_pages(address as usize, size, free) } else { free() }

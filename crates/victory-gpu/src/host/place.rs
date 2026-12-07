@@ -44,7 +44,7 @@ pub(super) fn on() -> bool {
 }
 
 pub(super) fn ordered_on() -> bool {
-    if crate::heapfeed::restrict_submission(){return false;}
+    if crate::heapfeed::restrict_submission()||crate::wc65::native_on(){return false;}
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_NATIVE"))
 }
@@ -652,6 +652,7 @@ impl HostList {
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
+        if crate::wc65::overlap(src as u64,len as u64){crate::wc65::stop("CPU constant source is native WC",src as u64,len as u64);}
         if crate::heapfeed::overlaps(src as u64,len as u64){crate::heapfeed::cpu_read(src as u64,len as u64);return None;}
         if !on() {
             return None;

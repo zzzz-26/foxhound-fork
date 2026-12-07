@@ -290,6 +290,8 @@ pub(crate) struct Shadow {
     // logical bounds of nested registered buffers sharing one native resource.
     fed_bias: Option<u64>,
     fed_root: bool,
+    // Stage65 standalone device-local buffer, not a global heap feed.
+    native65: bool,
     /// With [`windows_tiled`], of a one-sided window: `buffer` is a reserved
     /// buffer, `data` is null, and its pages get tiles as they are filled
     /// ([`Shadow::ensure_page`], [`Shadow::cpu_at`]).
@@ -4781,8 +4783,24 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+// Only active during the independent decommit trial; detached list/slot
+// references remain visible after the registered owner leaves its table.
+static STAGE65_LIVE_SHADOWS:Mutex<BTreeMap<(u64,u64),usize>>=Mutex::new(BTreeMap::new());
+fn stage65_shadow_born(a:u64,n:u64){if crate::lifecycle64::decommit_on(){
+    let mut m=STAGE65_LIVE_SHADOWS.lock().unwrap_or_else(|e|e.into_inner());*m.entry((a,n)).or_default()+=1;
+}}
+fn stage65_shadow_gone(a:u64,n:u64){if crate::lifecycle64::decommit_on(){
+    let mut m=STAGE65_LIVE_SHADOWS.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(count)=m.get_mut(&(a,n)){*count-=1;if *count==0{m.remove(&(a,n));}}
+}}
 impl Drop for Shadow {
     fn drop(&mut self) {
+        stage65_shadow_gone(self.start,self.len);
+        if self.native65 {
+            CARD_BYTES[0].fetch_sub(self.len.next_multiple_of(1<<16),Ordering::Relaxed);
+            LIVE[0].fetch_sub(1,Ordering::Relaxed);LIVE[1].fetch_sub(self.len,Ordering::Relaxed);
+            crate::wc65::dropped(self.len);return;
+        }
         if self.fed_bias.is_some() {
             if self.fed_root {
                 CARD_BYTES[0].fetch_sub(self.len,Ordering::Relaxed);
@@ -5618,7 +5636,7 @@ impl Shadow {
     }
 
     pub(crate) fn asked_ahead(&self) -> bool {
-        if self.fed(){return false;}
+        if self.fed()||self.native65{return false;}
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
@@ -5630,7 +5648,7 @@ impl Shadow {
 
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
-        self.place.is_some() || self.fed_bias.is_some()
+        self.place.is_some() || self.fed_bias.is_some() || self.native65
     }
 
     /// Offset of a title address from the buffer's start.
@@ -5709,6 +5727,7 @@ impl Shadow {
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        stage65_shadow_born(start,len);
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
@@ -5754,6 +5773,7 @@ impl Shadow {
             place: None,
             fed_bias: None,
             fed_root: false,
+            native65: false,
             tiled: None,
         }
     }
@@ -5793,6 +5813,13 @@ impl Shadow {
         Some((self.start>>16) as u32)
     }
     fn gpu_writes_inner(self:&Arc<Self>,list:&HostList,address:u64,len:u64,source:&'static str) {
+        crate::lifecycle64::invalidate(address as usize,len as usize);
+        if self.native65 {
+            self.written.store(true,Ordering::Relaxed);
+            list.defer_refresh(self,address as usize,len.min(self.left(address)) as usize);
+            list.note_unbacked_gpu_write(address,len.min(self.left(address)));
+            return;
+        }
         if self.fed(){
             let len=len.min(self.left(address));
             crate::heapfeed::gpu_write(address,len,source);
@@ -6867,6 +6894,7 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        crate::lifecycle64::refresh(from,to);
         let began = std::time::Instant::now();
         // (Which way the range was refreshed, for [`REFRESH_PATHS`].)
         let tally = |path: usize, copied: usize| {
@@ -7322,6 +7350,7 @@ impl Shadow {
     /// and none if the page has no tile (it reads zeros); of any other copy
     /// inside its mapping. The caller keeps `offset` inside the copy.
     fn cpu_at(&self, offset: usize) -> Option<*mut u8> {
+        if self.native65{crate::wc65::stop("unexpected CPU mapping",self.start+offset as u64,1);}
         if self.fed(){crate::heapfeed::stop("unexpected CPU access to native feed backing",self.start+offset as u64,1);}
         let Some(tiled) = &self.tiled else {
             return Some(self.data.wrapping_add(offset));
@@ -7494,6 +7523,7 @@ impl Shadow {
     /// `[at, at + n)` lies inside the copy, `to` holds `n` bytes, and the
     /// two do not overlap.
     unsafe fn read_copy(&self, at: usize, to: *mut u8, n: usize) {
+        if self.native65{crate::wc65::stop("unexpected CPU copy",self.start+at as u64,n as u64);}
         if self.fed(){crate::heapfeed::stop("unexpected CPU copy from feed backing",self.start+at as u64,n as u64);}
         if self.tiled.is_none() {
             // SAFETY: the caller's.
@@ -7619,6 +7649,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
+        if self.native65 && from<to{crate::wc65::stop("unexpected placed CPU copy",address as u64,bytes.len() as u64);}
         if from >= to || self.in_place() {
             return;
         }
@@ -8455,6 +8486,8 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map=buffers();
+    if crate::wc65::overlap(start,len){crate::wc65::stop("overlapping buffer registration",start,len);}
+    crate::wc65::registered(resource,start,len);
     if crate::heapfeed::overlaps(start,len) && crate::heapfeed::holding(start,len).is_none(){crate::heapfeed::stop("partially overlapping registered buffer",start,len);}
     map.insert(
         (start, resource),
@@ -8469,7 +8502,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map=buffers();
     if let Some(e)=map.get(&(start,resource)) && crate::heapfeed::candidate(start,e.end-start) && crate::heapfeed::overlaps(start,e.end-start){crate::heapfeed::stop("canonical root released",start,e.end-start);}
-    map.remove(&(start, resource));
+    let gone=map.remove(&(start, resource));
+    crate::wc65::unregister(resource,start);drop(map);
+    if let Some(s)=gone.and_then(|e|e.shadow).filter(|s|s.native65){crate::host::retire(s);}
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -8518,9 +8553,19 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     n
 }
 
-/// For the in-place census (`crate::inplace`): the title buffers (start,
-/// bytes, false) and the windows outside buffers that have a copy (start,
-/// bytes, true).
+/// Conservative check for the separate free-time decommit trial.
+pub(crate) fn stage65_no_shadow(a:u64,b:u64)->bool{
+    let Ok(registered)=BUFFERS.try_read() else{return false;};
+    let Ok(loose)=LOOSE.try_read() else{return false;};
+    let Ok(exact)=EXACT.map.try_read() else{return false;};
+    let Ok(live)=STAGE65_LIVE_SHADOWS.try_lock() else{return false;};
+    !live.keys().any(|&(k,n)|k<b&&a<k.saturating_add(n))
+        && !registered.iter().any(|(k,e)|k.0<b&&a<e.end)
+        && !loose.iter().any(|(&(k,n),_)|k<b&&a<k.saturating_add(n))
+        && !exact.keys().any(|&(k,n)|k<b&&a<k.saturating_add(n))
+}
+
+/// For the in-place census (`crate::inplace`): registered buffers and loose windows.
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -8750,6 +8795,7 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
     }
     let outside = || {
         if let Some(owner)=crate::heapfeed::holding(address,len){return Some(owner.clone());}
+        if crate::wc65::overlap(address,len.max(1)){crate::wc65::stop("unregistered range crosses native WC allocation",address,len);}
         if crate::heapfeed::overlaps(address,len.max(1)){crate::heapfeed::stop("unregistered range crosses feed boundary",address,len);}
         match bounded {
         Some((start, last)) => {
@@ -8838,6 +8884,27 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
                 map.get_mut(&key)?.shadow=Some(shared);
             }
         }
+    }
+    // Larp's standalone no-initial-data WC UAV class: admit only the exact
+    // registered allocation, before any legacy backing exists. No aliasing
+    // barriers or overlapping CPU mirrors are introduced.
+    if map.get(&key).is_some_and(|e|e.shadow.is_none()&&crate::wc65::candidate(key.1,key.0,e.end-key.0)){
+        let end=map[&key].end;let len=end-key.0;
+        let loose=LOOSE.try_read().ok();let exact=EXACT.map.try_read().ok();
+        let textures=crate::resource::stage65_texture_guard(key.0,end);
+        let clean=textures.is_some()&&!map.iter().any(|(k,e)|*k!=key&&k.0<end&&key.0<e.end)
+            && loose.as_ref().is_some_and(|m|!m.iter().any(|(&(a,n),_)|a<end&&key.0<a.saturating_add(n)))
+            && exact.as_ref().is_some_and(|m|!m.keys().any(|&(a,n)|a<end&&key.0<a.saturating_add(n)));
+        if clean && let Some(buffer)=card_room_for(len.next_multiple_of(1<<16)){
+            if crate::wc65::admit(key.1,key.0,len,&buffer){
+                let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+                let mut s=Shadow::new(buffer,std::ptr::null_mut(),gpu,key.0,len);
+                s.native65=true;*s.watched.get_mut()=NOT_WATCHED;*s.wc.get_mut()=2;
+                let s=Arc::new(s);map.get_mut(&key)?.shadow=Some(s.clone());return Some(s);
+            }
+            CARD_BYTES[0].fetch_sub(len.next_multiple_of(1<<16),Ordering::Relaxed);
+        }
+        crate::wc65::refused();
     }
     // Hold both view-table readers through initial port admission. Do not
     // wait for either while holding the registered table's writer.
@@ -9577,6 +9644,7 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
         note(shadow);
         return Some(shadow.clone());
     }
+    if crate::wc65::overlap(start,len){crate::wc65::stop("loose window overlaps native WC allocation",start,len);}
     if crate::heapfeed::overlaps(start,len){crate::heapfeed::stop("loose window would overlap feed",start,len);}
     note_overlap(&map, start, len);
     // In place, if asked for and the window's memory can be opened: the
@@ -10053,6 +10121,7 @@ impl ExactStore {
         // Fast path: concurrent read hits take only the shared lock.
         {
             let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+            if crate::wc65::overlap(address,len){crate::wc65::stop("incompatible exact view of native WC allocation",address,len);}
             if crate::heapfeed::overlaps(address,len){crate::heapfeed::stop("incompatible exact typed view",address,len);}
             assert!(!crate::port::stage52_overlaps(address,len), "stage52 canonical port: incompatible exact view; disable experiment");
             if let Some((shadow, last_frame)) = map.get(&(address, len)) {
@@ -10103,6 +10172,7 @@ impl ExactStore {
         let mut lost_race: Option<Arc<Shadow>> = None;
         let out = {
             let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+            if crate::wc65::overlap(address,len){crate::wc65::stop("incompatible exact view of native WC allocation",address,len);}
             if crate::heapfeed::overlaps(address,len){crate::heapfeed::stop("incompatible exact typed view",address,len);}
             assert!(!crate::port::stage52_overlaps(address,len), "stage52 canonical port: incompatible exact view; disable experiment");
             if let Some((existing, last_frame)) = map.get(&(address, len)) {
