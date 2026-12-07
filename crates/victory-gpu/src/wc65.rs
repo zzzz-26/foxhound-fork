@@ -2,7 +2,7 @@
 //! creation/ring/lock contract (GPL-3.0-or-later). Never infer GPU ownership
 //! from descriptor coverage. A native allocation is optional and bounded.
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,BTreeSet};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire,Release,Relaxed}};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -10,6 +10,12 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 const MAX_OBJECT: u64=8<<20;
 const MAX_NATIVE: u64=128<<20;
 const MAX_PENDING: u64=64<<20;
+// Stable cuts survive resource release: a descriptor that was made beside a
+// taken resource must not silently resolve to a newly enlarged window later.
+const MAX_CUTS:usize=16384;
+const CUT_ALIGN:u64=256;
+static RESOLVER_STATS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
+static HAS_CUTS:AtomicBool=AtomicBool::new(false);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Candidate { resource:usize, start:u64, len:u64, generation:u64 }
 #[derive(Clone,Copy,Default)]
@@ -26,6 +32,7 @@ static LIVE:AtomicU64=AtomicU64::new(0);
 struct State {
     candidates:BTreeMap<u64,Candidate>,
     native:BTreeMap<u64,Candidate>,
+    cuts:BTreeSet<u64>,
     pending:Vec<(ID3D12Resource,ID3D12Resource,u64)>,
     pending_bytes:u64,
 }
@@ -36,6 +43,62 @@ pub(crate) fn native_on()->bool{
     static ON:OnceLock<bool>=OnceLock::new();
     cfg!(feature="diagnostics") && ARMED.load(Acquire) && *ON.get_or_init(||crate::switch::on("VICTORY_STAGE65_NATIVE_WC")) && !crate::heapfeed::enabled()
 }
+pub(crate) fn resolver_on()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    native_on() && *ON.get_or_init(||crate::switch::on("VICTORY_STAGE66_WC_RESOLVER"))
+}
+/// Window origins remain 256-byte aligned so a shifted root CBV or raw
+/// descriptor preserves the original address alignment. The padding is
+/// not a claim of GPU ownership; it is only an exclusion for loose windows.
+pub(crate) fn cut_bounds(a:u64,n:u64)->Option<(u64,u64)>{
+    if n==0{return None;}
+    Some((a & !(CUT_ALIGN-1),a.checked_add(n)?.checked_next_multiple_of(CUT_ALIGN)?))
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum WindowPlan{Keep,Clip(u64,u64),Reject(&'static str)}
+// Larp's shadow::window_reach distinguishes the reach of an ask from its
+// rounded window. Unlike Larp's overlapping mirrors, carve a disjoint
+// segment here, never allowing a root to lose any of its original suffix.
+fn window_plan(s:&State,a:u64,b:u64,start:u64,len:u64,root:bool)->WindowPlan{
+    let Some(last)=start.checked_add(len) else{return WindowPlan::Reject("window extent overflow");};
+    if a<start || a>=b || b>last{return WindowPlan::Reject("invalid window reach");}
+    let reach=if root{last}else{b};
+    if meets(&s.native,a,reach-a){return WindowPlan::Reject("actual window reach intersects native allocation");}
+    let lo=s.cuts.range(start..=a).next_back().copied().unwrap_or(start);
+    let hi=s.cuts.range(reach..=last).next().copied().unwrap_or(last);
+    // Cuts remain after a free, but only live native ranges are excluded.
+    // A request spanning historical cuts can retain its original reach.
+    if meets(&s.native,lo,hi-lo){return WindowPlan::Reject("alignment padding intersects native allocation");}
+    if lo==start && hi==last{WindowPlan::Keep}else{WindowPlan::Clip(lo,hi-lo)}
+}
+/// Called while the loose table is write-locked. Admission holds its read
+/// guard until publication, so no new native range can appear mid-plan.
+pub(crate) fn resolve_window(a:u64,b:u64,start:u64,len:u64,root:bool)->(u64,u64){
+    if !resolver_on() || !crate::lifecycle64::wc_intersects(start as usize,len as usize){return (start,len);}
+    let plan={let s=state();window_plan(&s,a,b,start,len,root)};
+    match plan{
+        WindowPlan::Keep=>(start,len),
+        WindowPlan::Clip(lo,n)=>{
+            let count=RESOLVER_STATS[0].fetch_add(1,Relaxed)+1;
+            RESOLVER_STATS[1].fetch_add(len-n,Relaxed);
+            if count<=16 || count.is_power_of_two(){tracing::info!(request=format_args!("{a:#x}"),request_bytes=b-a,root,nominal=format_args!("{start:#x}"),nominal_bytes=len,chosen=format_args!("{lo:#x}"),chosen_bytes=n,count,"stage66 allocation-aware loose window");}
+            (lo,n)
+        }
+        WindowPlan::Reject(reason)=>{
+            RESOLVER_STATS[2].fetch_add(1,Relaxed);
+            tracing::error!(request=format_args!("{a:#x}"),request_bytes=b-a,root,nominal=format_args!("{start:#x}"),nominal_bytes=len,reason,"stage66 unresolved WC access");
+            stop(reason,a,if root{start.saturating_add(len).saturating_sub(a)}else{b-a});
+        }
+    }
+}
+// Probe under a loose-table reader. Only an already-published disjoint
+// owner may be returned; new allocation always re-plans under the writer.
+pub(crate) fn probe_window(a:u64,b:u64,start:u64,len:u64,root:bool)->Option<(u64,u64)>{
+    if !resolver_on() || !HAS_CUTS.load(Acquire) || !crate::lifecycle64::wc_intersects(start as usize,len as usize){return None;}
+    match window_plan(&state(),a,b,start,len,root){WindowPlan::Clip(lo,n)=>Some((lo,n)),_=>None}
+}
+pub(crate) fn window_hit(){RESOLVER_STATS[4].fetch_add(1,Relaxed);}
+pub(crate) fn padded_view(){RESOLVER_STATS[3].fetch_add(1,Relaxed);}
 fn class(bind:u16,flags:u16,allocates:bool,initial:bool,ring:bool)->bool{
     // Smaller than Larp's class: no special rings, initial data, or copy-only binds.
     allocates && !initial && !ring && matches!(bind,0x80|0x88) && flags&3<=1 && (flags>>3)&2==0 && flags&0x1f80!=0x980
@@ -114,6 +177,11 @@ pub(crate) fn admit(resource:usize,a:u64,n:u64,buffer:&ID3D12Resource)->bool{
     let mut s=state();
     if s.candidates.get(&a)!=Some(&c)||crate::lifecycle64::wc_generation(a as usize,n as usize)!=Some(c.generation)
         || s.pending_bytes+n>MAX_PENDING||LIVE.load(Relaxed)+n>MAX_NATIVE{return false;}
+    if resolver_on(){
+        let Some((lo,hi))=cut_bounds(a,n) else{return false;};
+        if s.cuts.len()+2>MAX_CUTS{return false;}
+        s.cuts.insert(lo);s.cuts.insert(hi);HAS_CUTS.store(true,Release);
+    }
     s.candidates.remove(&a);s.native.insert(a,c);
     s.pending.push((buffer.clone(),upload,n));s.pending_bytes+=n;
     LIVE.fetch_add(n,Relaxed);STATS[3].fetch_add(1,Relaxed);STATS[4].fetch_add(n,Relaxed);
@@ -131,6 +199,10 @@ pub(crate) fn report(){
     let s=state();let [candidates,candidate_bytes,revoked,admitted,admitted_bytes,released,initial_upload_bytes,refused]=STATS.each_ref().map(|x|x.load(Relaxed));
     let [creations,class_eligible,no_registration,shape_refused,generation_refused]=CLASSIFY.each_ref().map(|x|x.load(Relaxed));
     tracing::info!(creations,class_eligible,no_registration,shape_refused,generation_refused,candidates,candidate_bytes,revoked,admitted,admitted_bytes,released,initial_upload_bytes,refused,live_bytes=LIVE.load(Relaxed),pending_bytes=s.pending_bytes,eligible_now=s.candidates.len(),native_now=s.native.len(),"stage65 WC ownership census");
+    if resolver_on(){
+        let [segmented_asks,logical_padding_avoided,rejected,padded_views,segmented_hits]=RESOLVER_STATS.each_ref().map(|x|x.load(Relaxed));
+        tracing::info!(segmented_asks,logical_padding_avoided,rejected,padded_views,segmented_hits,stable_cuts=s.cuts.len(),"stage66 WC backing resolver census");
+    }
 }
 #[test] fn stage65_class_excludes_rings_readback_initial_and_borrowed(){
     assert!(class(0x88,0,true,false,false));assert!(class(0x80,1,true,false,false));
@@ -141,4 +213,20 @@ pub(crate) fn report(){
 #[test] fn stage65_overlap_revoke(){
     let mut s=State::default();s.candidates.insert(100,Candidate{resource:1,start:100,len:20,generation:1});
     assert!(!meets(&s.candidates,120,5));assert!(meets(&s.candidates,119,2));revoke(&mut s,105,1);assert!(s.candidates.is_empty());
+}
+
+#[test] fn stage66_window_reach_and_stable_cuts(){
+    let mut s=State::default();
+    let start=0x759c00000;let a=0x759de0000;let n=154892;
+    s.native.insert(a,Candidate{resource:1,start:a,len:n,generation:46});
+    let (lo,hi)=cut_bounds(a,n).unwrap();s.cuts.extend([lo,hi]);
+    let end=start+0x400000;
+    assert_eq!(window_plan(&s,start+256,start+512,start,0x400000,false),WindowPlan::Clip(start,lo-start));
+    assert_eq!(window_plan(&s,hi+256,hi+512,start,0x400000,true),WindowPlan::Clip(hi,end-hi));
+    assert!(matches!(window_plan(&s,a-256,a-128,start,0x400000,true),WindowPlan::Reject(_)));
+    assert!(matches!(window_plan(&s,a-16,a+16,start,0x400000,false),WindowPlan::Reject(_)));
+    assert!(matches!(window_plan(&s,a+n,a+n+1,start,0x400000,false),WindowPlan::Reject(_)));
+    s.native.clear();
+    assert_eq!(window_plan(&s,hi+256,hi+512,start,0x400000,true),WindowPlan::Clip(hi,end-hi));
+    assert_eq!(window_plan(&s,start+256,start+512,start,0x400000,false),WindowPlan::Clip(start,lo-start));
 }

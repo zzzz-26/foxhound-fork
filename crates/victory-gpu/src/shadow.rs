@@ -4783,13 +4783,16 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-// Only active during the independent decommit trial; detached list/slot
-// references remain visible after the registered owner leaves its table.
+// Active during the independent decommit or allocation-aware native trial;
+// detached list/slot references remain visible after leaving the table.
 static STAGE65_LIVE_SHADOWS:Mutex<BTreeMap<(u64,u64),usize>>=Mutex::new(BTreeMap::new());
-fn stage65_shadow_born(a:u64,n:u64){if crate::lifecycle64::decommit_on(){
+fn stage65_track_shadow(a:u64,n:u64)->bool{
+    crate::lifecycle64::decommit_on() || (crate::wc65::resolver_on() && crate::lifecycle64::wc_intersects(a as usize,n as usize))
+}
+fn stage65_shadow_born(a:u64,n:u64){if stage65_track_shadow(a,n){
     let mut m=STAGE65_LIVE_SHADOWS.lock().unwrap_or_else(|e|e.into_inner());*m.entry((a,n)).or_default()+=1;
 }}
-fn stage65_shadow_gone(a:u64,n:u64){if crate::lifecycle64::decommit_on(){
+fn stage65_shadow_gone(a:u64,n:u64){if stage65_track_shadow(a,n){
     let mut m=STAGE65_LIVE_SHADOWS.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(count)=m.get_mut(&(a,n)){*count-=1;if *count==0{m.remove(&(a,n));}}
 }}
@@ -8778,6 +8781,35 @@ fn stage28_root_cache_is_weak_exact_and_generation_checked() {
     assert!(cache.get(0x1000, (1, 2)).is_none());
 }
 
+// Adapted from Larp shadow::view_extent (GPL-3.0-or-later). A descriptor's
+// declared width may include the 16-byte allocation alignment tail. The
+// element reach, not that tail, determines whether the owner can serve it.
+fn stage66_padding(base:u64,width:u64,read_start:u64,read_end:u64,actual_end:u64)->bool{
+    let Some(end)=base.checked_add(width) else{return false;};
+    let Some(actual)=actual_end.checked_sub(base) else{return false;};
+    actual>0 && actual_end<end && actual.checked_next_multiple_of(16)==Some(width)
+        && read_start>=base && read_end>read_start && read_end<=actual_end
+}
+pub(crate) fn stage66_view_extent(base:u64,width:u64,read_start:u64,bytes:u64)->u64{
+    if !crate::wc65::resolver_on() || !width.is_multiple_of(16) || width==0
+        || !crate::lifecycle64::wc_intersects(base as usize,width as usize){return width;}
+    let (Some(end),Some(read_end))=(base.checked_add(width),read_start.checked_add(bytes)) else{return width;};
+    let map=buffers_read();
+    if map.range(..=(base,usize::MAX)).rev().take(64).any(|(_,e)|e.end>=end){return width;}
+    let Some((_,e))=map.range((base,0)..=(base,usize::MAX)).max_by_key(|(_,e)|e.end) else{return width;};
+    if !stage66_padding(base,width,read_start,read_end,e.end){return width;}
+    if map.range((e.end,0)..(end,0)).next().is_some(){return width;}
+    crate::wc65::padded_view();e.end-base
+}
+#[test] fn stage66_padded_descriptor_extent(){
+    let a=0x759de0000;let n=154892;let width=154896;
+    assert!(stage66_padding(a,width,a,a+n,a+n));
+    assert!(!stage66_padding(a,width,a,a+n+1,a+n));
+    assert!(!stage66_padding(a,width+16,a,a+n,a+n));
+    assert!(!stage66_padding(a,width,a-1,a+n,a+n));
+    assert!(!stage66_padding(a,width,a,a,a+n));
+}
+
 fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -8892,9 +8924,16 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
         let end=map[&key].end;let len=end-key.0;
         let loose=LOOSE.try_read().ok();let exact=EXACT.map.try_read().ok();
         let textures=crate::resource::stage65_texture_guard(key.0,end);
-        let clean=textures.is_some()&&!map.iter().any(|(k,e)|*k!=key&&k.0<end&&key.0<e.end)
-            && loose.as_ref().is_some_and(|m|!m.iter().any(|(&(a,n),_)|a<end&&key.0<a.saturating_add(n)))
-            && exact.as_ref().is_some_and(|m|!m.keys().any(|&(a,n)|a<end&&key.0<a.saturating_add(n)));
+        // Never add a partition cut through an already published window,
+        // including detached shadows still kept by a list or descriptor.
+        let (guard_start,guard_end)=if crate::wc65::resolver_on(){
+            crate::wc65::cut_bounds(key.0,len).unwrap_or((0,u64::MAX))
+        }else{(key.0,end)};
+        let live_clean=!crate::wc65::resolver_on() || STAGE65_LIVE_SHADOWS.try_lock().ok().is_some_and(|m|
+            !m.keys().any(|&(a,n)|a<guard_end&&guard_start<a.saturating_add(n)));
+        let clean=live_clean&&textures.is_some()&&!map.iter().any(|(k,e)|*k!=key&&k.0<end&&key.0<e.end)
+            && loose.as_ref().is_some_and(|m|!m.iter().any(|(&(a,n),_)|a<guard_end&&guard_start<a.saturating_add(n)))
+            && exact.as_ref().is_some_and(|m|!m.keys().any(|&(a,n)|a<guard_end&&guard_start<a.saturating_add(n)));
         if clean && let Some(buffer)=card_room_for(len.next_multiple_of(1<<16)){
             if crate::wc65::admit(key.1,key.0,len,&buffer){
                 let gpu=unsafe{buffer.GetGPUVirtualAddress()};
@@ -9571,6 +9610,11 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
                 }
             }
         }
+        if let Some(key)=crate::wc65::probe_window(address,end,named.0,named.1,unsized_ask)
+            && let Some(shadow)=map.get(&key)
+        {
+            note(shadow);crate::wc65::window_hit();return Some(shadow.clone());
+        }
     }
     // The window is there already (nearly always): readers share the lock.
     if !canonical && !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
@@ -9643,6 +9687,12 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
+    }
+    // The nominal window may include bytes no descriptor can address.
+    // Resolve its actual reach against WC ownership before allocating it.
+    let (start,len)=crate::wc65::resolve_window(address,end,start,len,unsized_ask);
+    if let Some(shadow)=map.get(&(start,len)) {
+        note(shadow);return Some(shadow.clone());
     }
     if crate::wc65::overlap(start,len){crate::wc65::stop("loose window overlaps native WC allocation",start,len);}
     if crate::heapfeed::overlaps(start,len){crate::heapfeed::stop("loose window would overlap feed",start,len);}

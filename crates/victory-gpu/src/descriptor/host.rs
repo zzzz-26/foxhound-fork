@@ -6383,7 +6383,8 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     }
     if bounded_view_on()
         && matches!(view, View::Shader(..) | View::Placed(false, ..))
-        && let Some((base, width)) = buffer_extent(view)
+        && let Some((base, width)) = buffer_extent(view).map(|(base,width)|
+            (base,crate::shadow::stage66_view_extent(base,width,address,len)))
         && let Some(kind) = view_elements(view)
         && bounded_view_span(base, width, address, len, kind)
     {
@@ -6395,7 +6396,7 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
+        && let Some(shadow) = crate::shadow::find(base, crate::shadow::stage66_view_extent(base,width,address,len))
     {
         return Some((view_home(shadow, address, len, view_elements(view)?, matches!(view, View::Shader(..) | View::Placed(false, ..))), address, len));
     }
@@ -6575,6 +6576,7 @@ fn buffer_srv(
     let start = address.checked_add(own.FirstElement.checked_mul(unit)?)?;
     let bytes = u64::from(own.NumElements).checked_mul(unit)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
+    let len=crate::shadow::stage66_view_extent(address,len,start,bytes);
     let bounded = bounded_view_on() && bounded_view_span(address, len, start, bytes, kind);
     let mut shadow = if bounded {
         crate::shadow::find_bounded_view(address, len, start, bytes)?
@@ -6715,7 +6717,6 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -6729,9 +6730,12 @@ fn buffer_uav(
     };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let start = address.checked_add(own.FirstElement.checked_mul(unit)?)?;
+    let bytes=u64::from(own.NumElements).checked_mul(unit)?;
+    let len=crate::shadow::stage66_view_extent(address,len,start,bytes);
+    let mut shadow = crate::shadow::find(address, len)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, false);
+    let home = view_home(shadow.clone(), start, bytes, kind, false);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
