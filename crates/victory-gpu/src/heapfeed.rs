@@ -750,9 +750,11 @@ pub(crate) fn cpu_read(at:u64,n:u64) {
 }
 pub(crate) fn cpu_write(at:u64,n:u64){cpu_read(at,n);}
 
-struct Batch {number:u64,bytes:u64,_target:ID3D12Resource,_upload:Vec<ID3D12Resource>,_list:ID3D12GraphicsCommandList,_allocator:ID3D12CommandAllocator}
+struct Batch {number:u64,bytes:u64,_targets:Vec<ID3D12Resource>,_upload:Vec<ID3D12Resource>,_list:ID3D12GraphicsCommandList,_allocator:ID3D12CommandAllocator}
 struct Sends {fence:ID3D12Fence,next:u64,bytes:u64,batches:VecDeque<Batch>, reusable:Vec<(ID3D12CommandAllocator,ID3D12GraphicsCommandList)>}
 static SEND:Mutex<Option<Sends>>=Mutex::new(None);
+static NATIVE_BATCH: [AtomicU64;3]=[const{AtomicU64::new(0)};3];
+pub(crate) fn native_batch_stats()->[u64;3]{NATIVE_BATCH.each_ref().map(|v|v.load(Relaxed))}
 impl Sends {
     fn poll(&mut self){
         let done=unsafe{self.fence.GetCompletedValue()};
@@ -811,8 +813,12 @@ pub(crate) fn flush(host:&crate::host::Host){
         if let Some(sender)=guard.as_mut(){sender.poll();}
         if !pending.is_empty(){
             let sender=guard.get_or_insert_with(||Sends{fence:unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap_or_else(|_|crate::wc65::stop("create initial upload fence",0,0)),next:0,bytes:0,batches:VecDeque::new(),reusable:Vec::new()});
-            for (target,upload,n) in pending{
-                issue(host,&target,sender,upload,n,vec![(0,0,n)]);crate::wc65::uploaded(n);
+            if crate::wc65::batch_on(){
+                issue_native_batch(host,sender,pending);
+            }else{
+                for (target,upload,n) in pending{
+                    issue(host,&target,sender,upload,n,vec![(0,0,n)]);crate::wc65::uploaded(n);
+                }
             }
         }
     }
@@ -892,27 +898,56 @@ pub(crate) fn flush(host:&crate::host::Host){
         f.recycled.extend(recycle.drain(..keep));
     }
 }
+// One reusable command list and allocator per upload batch. All targets
+// and staging buffers remain alive until its fence retires, even when an
+// allocation was unregistered while the batch was pending.
+fn begin_upload(host:&crate::host::Host,sender:&mut Sends,bytes:u64)->(ID3D12CommandAllocator,ID3D12GraphicsCommandList){
+    sender.room(bytes);
+    if let Some((allocator,list))=sender.reusable.pop(){
+        unsafe{allocator.Reset()}.unwrap_or_else(|_|stop("reset upload allocator",0,0));
+        unsafe{list.Reset(&allocator,None)}.unwrap_or_else(|_|stop("reset upload list",0,0));
+        (allocator,list)
+    } else {
+        let allocator:ID3D12CommandAllocator=unsafe{host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)}.unwrap_or_else(|_|stop("create upload allocator",0,0));
+        let list:ID3D12GraphicsCommandList=unsafe{host.device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None)}.unwrap_or_else(|_|stop("create upload list",0,0));
+        (allocator,list)
+    }
+}
+fn submit_upload(host:&crate::host::Host,sender:&mut Sends,allocator:ID3D12CommandAllocator,list:ID3D12GraphicsCommandList,targets:Vec<ID3D12Resource>,uploads:Vec<ID3D12Resource>,bytes:u64,runs:u64){
+    unsafe{
+        list.Close().unwrap_or_else(|_|stop("close upload list",0,0));
+        let command:ID3D12CommandList=list.cast().unwrap_or_else(|_|stop("cast upload list",0,0));
+        host.queue().ExecuteCommandLists(&[Some(command)]);
+    }
+    sender.next+=1;let number=sender.next;sender.bytes+=bytes;
+    sender.batches.push_back(Batch{number,bytes,_targets:targets,_upload:uploads,_list:list,_allocator:allocator});
+    unsafe{host.queue().Signal(&sender.fence,number)}.unwrap_or_else(|_|stop("signal upload fence",0,0));
+    add(13,bytes);add(14,runs);add(15,1);
+}
 fn issue(host:&crate::host::Host,buffer:&ID3D12Resource,sender:&mut Sends,upload:ID3D12Resource,bytes:u64,copies:Vec<(u64,u64,u64)>){
-        sender.room(bytes);
-        let (allocator,list)=if let Some((allocator,list))=sender.reusable.pop(){
-            unsafe{allocator.Reset()}.unwrap_or_else(|_|stop("reset upload allocator",0,0));
-            unsafe{list.Reset(&allocator,None)}.unwrap_or_else(|_|stop("reset upload list",0,0));
-            (allocator,list)
-        } else {
-            let allocator:ID3D12CommandAllocator=unsafe{host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)}.unwrap_or_else(|_|stop("create upload allocator",0,0));
-            let list:ID3D12GraphicsCommandList=unsafe{host.device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,&allocator,None)}.unwrap_or_else(|_|stop("create upload list",0,0));
-            (allocator,list)
-        };
-        unsafe{
-            for &(dst,src,n) in &copies {list.CopyBufferRegion(buffer,dst,&upload,src,n);}
-            list.Close().unwrap_or_else(|_|stop("close upload list",0,0));
-            let command:ID3D12CommandList=list.cast().unwrap_or_else(|_|stop("cast upload list",0,0));
-            host.queue().ExecuteCommandLists(&[Some(command)]);
-        }
-        sender.next+=1;let number=sender.next;sender.bytes+=bytes;
-        sender.batches.push_back(Batch{number,bytes,_target:buffer.clone(),_upload:vec![upload],_list:list,_allocator:allocator});
-        unsafe{host.queue().Signal(&sender.fence,number)}.unwrap_or_else(|_|stop("signal upload fence",0,0));
-        add(13,bytes);add(14,copies.len() as u64);add(15,1);
+    let (allocator,list)=begin_upload(host,sender,bytes);
+    unsafe{for &(dst,src,n) in &copies {list.CopyBufferRegion(buffer,dst,&upload,src,n);}}
+    submit_upload(host,sender,allocator,list,vec![buffer.clone()],vec![upload],bytes,copies.len() as u64);
+}
+// Distinct new default-buffer resources, each with an independent upload
+// snapshot. They can all promote to COPY_DEST in this one direct list;
+// buffer COMMON decay occurs at the separate ExecuteCommandLists boundary
+// before dependent render lists, just as for the former per-object sends.
+// The pending set is already bounded (64 MiB) by wc65::admit.
+fn issue_native_batch(host:&crate::host::Host,sender:&mut Sends,pending:Vec<(ID3D12Resource,ID3D12Resource,u64)>){
+    if pending.is_empty(){return;}
+    let bytes=pending.iter().map(|(_,_,n)|*n).sum::<u64>();
+    if bytes==0||bytes>IN_FLIGHT{crate::wc65::stop("invalid native upload batch",0,bytes);}
+    let runs=pending.len() as u64;
+    let (allocator,list)=begin_upload(host,sender,bytes);
+    let mut targets=Vec::with_capacity(pending.len());let mut uploads=Vec::with_capacity(pending.len());
+    for (target,upload,n) in pending{
+        unsafe{list.CopyBufferRegion(&target,0,&upload,0,n);}
+        targets.push(target);uploads.push(upload);
+    }
+    submit_upload(host,sender,allocator,list,targets,uploads,bytes,runs);
+    crate::wc65::uploaded(bytes);
+    NATIVE_BATCH[0].fetch_add(1,Relaxed);NATIVE_BATCH[1].fetch_add(runs,Relaxed);NATIVE_BATCH[2].fetch_add(bytes,Relaxed);
 }
 
 pub(crate) fn log(){if !enabled(){return;}

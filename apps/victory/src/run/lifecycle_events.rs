@@ -3,11 +3,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
 use victory_hle::lifecycle64 as life;
 use victory_hle::wc65;
+use victory_hle::final68;
 use super::heap_event_table::{Function, IMAGE_HASH};
 
-static ORIGINALS: [AtomicUsize;8]=[const {AtomicUsize::new(0)};8];
+static ORIGINALS: [AtomicUsize;9]=[const {AtomicUsize::new(0)};9];
 static IMAGE: AtomicUsize=AtomicUsize::new(0);
-const FNS:[Function;8]=[
+const FNS:[Function;9]=[
     Function {rva:0x4F8_EB60,entry:&[0x48,0x81,0xEC,0x98,0,0,0],rip_relative:&[]},
     Function {rva:0x4F8_EA40,entry:&[0x41,0x57,0x41,0x56,0x56,0x57,0x53],rip_relative:&[]},
     Function {rva:0x50F_75C0,entry:&[0x48,0x8B,0x05,0xF9,0x64,0xD2,0x04],rip_relative:&[3]},
@@ -17,6 +18,8 @@ const FNS:[Function;8]=[
     Function {rva:0x006_DC20,entry:&[0x41,0x57,0x41,0x56,0x56],rip_relative:&[]},
     Function {rva:0x512_1690,entry:&[0x41,0x57,0x41,0x56,0x41,0x55],rip_relative:&[]},
     Function {rva:0x249_59D0,entry:&[0x41,0x57,0x41,0x56,0x41,0x54],rip_relative:&[]},
+    // Larp tex_unlock, exact-image signature.
+    Function {rva:0x4E8_ABE0,entry:&[0x49,0x89,0xC8,0x48,0x8B,0x49,0x10],rip_relative:&[]},
 ];
 fn windows()->life::Windows {
     let base=IMAGE.load(Acquire);
@@ -85,22 +88,47 @@ extern "system" fn create65(buf:usize,init:usize)->u64{
     let (allocates,initial)=if init==0{(true,false)}else{unsafe{(((init+16) as *const usize).read_unaligned()==0,(init as *const usize).read_unaligned()!=0)}};
     wc65::begin(bind,flags,allocates,initial);
     let result=original(buf,init);
-    let (_,_,a,n)=if result&0xff!=0{unsafe{buffer_info(buf)}}else{(0,0,0,0)};
-    wc65::finish(result&0xff!=0,a,n);result
+    let (bind,flags,a,n)=if result&0xff!=0{unsafe{buffer_info(buf)}}else{(0,0,0,0)};
+    wc65::finish(result&0xff!=0,a,n);
+    if result&0xff!=0{final68::created(final68::Resource{start:a,len:n,bind,flags},initial,allocates,wc65::in_ring());}
+    result
+}
+unsafe fn lock68_info(lock:usize)->final68::Lock{
+    let resource=unsafe{((lock+0x30) as *const usize).read_unaligned()};
+    let (bind,flags,a,n)=unsafe{buffer_info(resource)};
+    final68::Lock{resource:final68::Resource{start:a,len:n,bind,flags},
+        ptr:unsafe{(lock as *const usize).read_unaligned()},
+        len:unsafe{((lock+0x18) as *const u32).read_unaligned()} as usize,
+        mode:unsafe{((lock+0x3c) as *const u8).read()}}
 }
 extern "system" fn lock65(lock:usize)->u64{
     let original:extern "system" fn(usize)->u64=unsafe{std::mem::transmute(ORIGINALS[6].load(Acquire))};
-    if lock!=0{
+    let before=if lock!=0{
         let resource=unsafe{((lock+0x30) as *const usize).read_unaligned()};
-        let (_,_,a,n)=unsafe{buffer_info(resource)};
-        wc65::cpu_access(a,n);
-    }
+        let (bind,flags,a,n)=unsafe{buffer_info(resource)};
+        let r=final68::Resource{start:a,len:n,bind,flags};
+        if final68::wc_active(){final68::lock_begin(lock,r);}
+        else{wc65::cpu_access(a,n);}
+        Some(r)
+    }else{None};
     let result=original(lock);
     if lock!=0&&result&0xff!=0{
-        let a=unsafe{(lock as *const usize).read_unaligned()};
-        let n=unsafe{((lock+0x18) as *const u32).read_unaligned()} as usize;
-        wc65::cpu_access(a,n);
+        if final68::wc_active(){let l=unsafe{lock68_info(lock)};final68::lock_end(lock,true,l);}
+        else{
+            let a=unsafe{(lock as *const usize).read_unaligned()};
+            let n=unsafe{((lock+0x18) as *const u32).read_unaligned()} as usize;
+            wc65::cpu_access(a,n);
+        }
+    }else if let Some(resource)=before {
+        final68::lock_end(lock,false,final68::Lock{resource,ptr:0,len:0,mode:0});
     }
+    result
+}
+extern "system" fn unlock68(lock:usize)->u64{
+    let original:extern "system" fn(usize)->u64=unsafe{std::mem::transmute(ORIGINALS[8].load(Acquire))};
+    let saved=(lock!=0 && final68::wc_active()).then(||unsafe{lock68_info(lock)});
+    let result=original(lock);
+    if let Some(l)=saved{final68::unlocked(lock,l);}
     result
 }
 extern "system" fn ring65(ring:usize,flags:u32,factory:usize)->u64{
@@ -146,6 +174,9 @@ pub fn install_lifecycle(hash:&str,base:usize,size:usize) {
             (5,create65 as *const () as usize),(6,lock65 as *const () as usize),(7,ring65 as *const () as usize)
         ]){
             wc65::arm();tracing::info!("stage65 WC creation, lock and ring hooks installed");
+            if final68::enabled() && install(base,size,&[(8,unlock68 as *const () as usize)]){
+                final68::arm_wc();tracing::info!("stage68 WC producer unlock hook installed");
+            }
         }
     }
 }

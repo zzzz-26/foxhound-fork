@@ -170,3 +170,6 @@ pub use victory_gpu::heapfeed_audit;
 pub use victory_gpu::lifecycle64;
 #[cfg(windows)]
 pub use victory_gpu::wc65;
+
+#[cfg(windows)]
+pub use victory_gpu::final68;

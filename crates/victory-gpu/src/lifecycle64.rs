@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const MAX_LIVE: usize = 262_144;
 type Span = (usize, usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Range { end: usize, generation: u64 }
+struct Range { end: usize, generation: u64, final_valid: bool }
 
 #[derive(Default)]
 struct Ledger {
@@ -20,6 +20,7 @@ struct Ledger {
     placed: u64,
     released: u64,
     replaced: u64,
+    revoked: u64,
     bytes: u64,
     peak: u64,
 }
@@ -30,8 +31,7 @@ impl Ledger {
         if a >= b { return; }
         let first = self.live.range(..=a).next_back()
             .filter(|(_, r)| r.end > a).map_or(a, |(&k, _)| k);
-        let keys: Vec<_> = self.live.range(first..b).map(|(&k, _)| k).collect();
-        for k in keys {
+        while let Some((&k,_))=self.live.range(first..b).next() {
             if let Some(r) = self.live.remove(&k) {
                 self.bytes -= (r.end - k) as u64;
                 self.released += 1;
@@ -50,10 +50,17 @@ impl Ledger {
             return;
         }
         self.generation += 1;
-        self.live.insert(a, Range { end: b, generation: self.generation });
+        self.live.insert(a, Range { end: b, generation: self.generation, final_valid: true });
         self.placed += 1;
         self.bytes += n as u64;
         self.peak = self.peak.max(self.bytes);
+    }
+    fn revoke(&mut self,a:usize,b:usize){
+        if a>=b{return;}
+        let first=self.live.range(..=a).next_back().filter(|(_,r)|r.end>a).map_or(a,|(&k,_)|k);
+        for (_,r) in self.live.range_mut(first..b){
+            if r.final_valid {r.final_valid=false;self.revoked+=1;}
+        }
     }
     fn contains(&self, a: usize, b: usize) -> bool {
         !self.invalid && a < b && self.live.range(..=a).next_back().is_some_and(|(_, r)| r.end >= b)
@@ -82,6 +89,12 @@ impl Windows {
 struct StreamState { windows: Option<Windows>, ledger: Ledger }
 static STREAM: OnceLock<Mutex<StreamState>> = OnceLock::new();
 static WC: OnceLock<Mutex<Ledger>> = OnceLock::new();
+// Broad monotonic bounds for the common negative query. Writers publish
+// bounds before placing a generation; readers still verify the ledger.
+static STREAM_GPU_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static STREAM_GPU_MAX: AtomicUsize = AtomicUsize::new(0);
+static STREAM_CPU_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static STREAM_CPU_MAX: AtomicUsize = AtomicUsize::new(0);
 static STREAM_ON: AtomicUsize = AtomicUsize::new(0);
 static WC_ON: AtomicUsize = AtomicUsize::new(0);
 static REFRESHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -102,6 +115,12 @@ fn observe_windows(s: &mut StreamState, w: Windows) {
         // An address translation change invalidates the entire prior map.
         s.ledger.live.clear(); s.ledger.bytes = 0;
         s.windows = Some(w);
+        if let Some(end)=w.gpu.checked_add(w.size).filter(|_|w.gpu!=0){
+            STREAM_GPU_MIN.fetch_min(w.gpu,Relaxed);STREAM_GPU_MAX.fetch_max(end,Release);
+        }
+        if let Some(end)=w.cpu.checked_add(w.size).filter(|_|w.cpu!=0){
+            STREAM_CPU_MIN.fetch_min(w.cpu,Relaxed);STREAM_CPU_MAX.fetch_max(end,Release);
+        }
     }
 }
 pub fn placed(w: Windows, chunks: &[(usize, usize)]) {
@@ -119,21 +138,42 @@ pub fn released(w: Windows, a: usize, n: usize) {
     observe_windows(&mut s,w);
     if let Some((a,b))=w.bound(a,n) { s.ledger.remove(a,b); }
 }
-/// Layer writes and GPU-write declarations revoke candidate finality.
-/// These are deliberately conservative notifications, not a claim of
-/// complete coverage; the legacy coherence path remains authoritative.
+/// Cheap negative filter; exact generation is always obtained under the book.
+fn stream_gpu_maybe(a:usize,b:usize)->bool{
+    a<b && a<STREAM_GPU_MAX.load(Acquire) && b>STREAM_GPU_MIN.load(Relaxed)
+}
+pub(crate) fn stream_maybe(a:usize,b:usize)->bool{
+    stream_gpu_maybe(a,b) || (a<b && a<STREAM_CPU_MAX.load(Acquire) && b>STREAM_CPU_MIN.load(Relaxed))
+}
+#[cfg(windows)]
+pub(crate) fn stream_generation(a:usize,b:usize)->Option<u64>{
+    if !stream_gpu_maybe(a,b){return None;}
+    let s=stream();
+    if !s.ledger.contains(a,b){return None;}
+    s.ledger.live.range(..=a).next_back().filter(|(_,r)|r.final_valid).map(|(_,r)|r.generation)
+}
+/// Layer writes and GPU-write declarations revoke producer finality.
+/// Both streamed aliases are translated, including partial overlaps.
 pub(crate) fn invalidate(a: usize,n: usize) {
-    if STREAM_ON.load(Acquire)==0 || n==0 {return;}
+    #[cfg(windows)] crate::final68::invalidate(a,n);
+    let Some(b)=a.checked_add(n).filter(|&b|b>a) else{return;};
+    if STREAM_ON.load(Acquire)==0 || !stream_maybe(a,b){return;}
     let mut s=stream();
-    if let Some(b)=a.checked_add(n) {s.ledger.remove(a,b);}
-    if let Some((a,b))=s.windows.and_then(|w|w.bound(a,n)) {s.ledger.remove(a,b);}
+    s.ledger.revoke(a,b);
+    if let Some(w)=s.windows {
+        let lo=a.max(w.cpu);let hi=b.min(w.cpu.saturating_add(w.size));
+        if lo<hi && let Some((a,b))=w.bound(lo,hi-lo){s.ledger.revoke(a,b);}
+    }
 }
 pub(crate) fn refresh(a: usize,b: usize) {
-    if STREAM_ON.load(Acquire)!=0 && stream().ledger.contains(a,b) {
+    // Stage 64 used both global mutexes for every refresh. Exclude the
+    // overwhelmingly common out-of-region requests before either lock.
+    if STREAM_ON.load(Acquire)!=0 && stream_gpu_maybe(a,b) && stream().ledger.contains(a,b) {
         REFRESHES[0].fetch_add(1,Relaxed);
         REFRESHES[1].fetch_add((b-a) as u64,Relaxed);
     }
-    if WC_ON.load(Acquire)!=0 && wc().contains(a,b) {
+    let base=BASE.load(Acquire);
+    if WC_ON.load(Acquire)!=0 && (base==0 || (a<END.load(Relaxed)&&b>base)) && wc().contains(a,b) {
         REFRESHES[2].fetch_add(1,Relaxed);
         REFRESHES[3].fetch_add((b-a) as u64,Relaxed);
     }
@@ -227,6 +267,7 @@ fn note_commit(a:usize,b:usize) {
 pub fn reservation_freed(at:usize) {
     if at!=0 && BASE.compare_exchange(at,0,Release,Relaxed).is_ok() {
         RESERVE_ARMED.store(0,Release);
+        #[cfg(windows)] crate::final68::clear_wc();
         tracing::info!("stage64 WC demand reservation released");
     }
 }
@@ -286,6 +327,10 @@ pub fn allocated(allocator:usize,a:usize,n:usize) {
     if allocator!=WC_ON.load(Acquire) || allocator==0 || a==0 {return;}
     let gate=WC_MUTATION.lock().unwrap_or_else(|e|e.into_inner());
     let n=n.max(1);
+    #[cfg(windows)]
+    if crate::wc65::page_policy() && crate::wc65::overlap(a as u64,n as u64){
+        crate::wc65::stop("new allocator lifetime overlaps live native owner",a as u64,n as u64);
+    }
     let base=BASE.load(Acquire);
     if base!=0 && base<=a && a<END.load(Relaxed) {
         let Some((lo,hi))=pages(a,n).filter(|&(lo,hi)|lo>=base && hi<=END.load(Relaxed)) else {
@@ -301,6 +346,7 @@ pub fn allocated(allocator:usize,a:usize,n:usize) {
         COMMIT_BYTES.fetch_add((hi-lo) as u64,Relaxed);
     }
     wc().insert(a,n);
+    crate::final68::allocated(a,n);
     drop(gate);report();
 }
 pub fn freeing(allocator:usize,a:usize) {
@@ -309,7 +355,8 @@ pub fn freeing(allocator:usize,a:usize) {
     let (n,valid)={let w=wc();(w.live.get(&a).map(|r|r.end-a),!w.invalid&&w.replaced==0&&UNKNOWN_FREES.load(Relaxed)==0)};
     #[cfg(windows)]
     if let Some(n)=n{crate::wc65::allocation_free(a,n);}
-    if !wc().free_start(a){UNKNOWN_FREES.fetch_add(1,Relaxed);}
+    if !wc().free_start(a){UNKNOWN_FREES.fetch_add(1,Relaxed);#[cfg(windows)] crate::final68::clear_wc();}
+    #[cfg(windows)] if let Some(n)=n{crate::final68::freed(a,n);}
     #[cfg(windows)]
     if decommit_on()&&valid&&let Some((lo,hi))=n.and_then(|n|interior(a,n)){
         let base=BASE.load(Acquire);
@@ -345,7 +392,7 @@ fn report() {
     let v=REFRESHES.each_ref().map(|v|v.load(Relaxed));
     tracing::info!(stream_live=s.ledger.live.len(),stream_bytes=s.ledger.bytes,
         stream_peak=s.ledger.peak,stream_placements=s.ledger.placed,stream_releases=s.ledger.released,
-        stream_replacements=s.ledger.replaced,stream_invalid=s.ledger.invalid,
+        stream_replacements=s.ledger.replaced,stream_finality_revoked=s.ledger.revoked,stream_invalid=s.ledger.invalid,
         wc_live=w.live.len(),wc_bytes=w.bytes,wc_peak=w.peak,wc_allocations=w.placed,wc_frees=w.released,
         wc_invalid=w.invalid,unknown_frees=UNKNOWN_FREES.load(Relaxed),
         streamed_refreshes=v[0],streamed_refresh_bytes=v[1],wc_refreshes=v[2],wc_refresh_bytes=v[3],
@@ -358,11 +405,18 @@ fn report() {
     drop(w);drop(s);
     #[cfg(windows)]
     crate::wc65::report();
+    #[cfg(windows)] crate::final68::report();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn stage68_revocation_is_not_a_release(){
+        let mut l=Ledger::default();l.insert(100,100);let generation=l.live[&100].generation;
+        l.revoke(150,151);assert!(l.contains(100,200));assert_eq!(l.released,0);assert_eq!(l.bytes,100);
+        assert!(!l.live[&100].final_valid);assert_eq!(l.revoked,1);l.revoke(150,151);assert_eq!(l.revoked,1);
+        l.remove(100,200);l.insert(100,100);assert!(l.live[&100].final_valid);assert!(l.live[&100].generation>generation);
+    }
     #[test] fn stage64_partial_release_invalidates_whole_generation() {
         let mut l=Ledger::default();l.insert(100,100);
         assert!(l.contains(110,190));let old=l.live[&100].generation;

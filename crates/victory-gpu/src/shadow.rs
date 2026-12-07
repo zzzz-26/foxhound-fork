@@ -206,6 +206,8 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never), plus two ranges taken whole.
     copied: Mutex<Copied>,
+    // Host-side content version for bounded producer certificates.
+    final68_revision: AtomicU64,
     /// Lock-free lower bound on all entries of `copied.pages` once `copied.unfilled == 0`
     /// (`0` while any page has never been copied whole).
     min_taken: AtomicU64,
@@ -5746,6 +5748,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranged: [(0, 0, 0); 2], proof: None, unfilled: pages as usize, stage49_floors: Vec::new() }),
+            final68_revision: AtomicU64::new(1),
             min_taken: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             unwatched_baseline: Default::default(),
@@ -5975,6 +5978,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        if crate::final68::enabled(){crate::lifecycle64::invalidate(address,len);self.final68_revision.fetch_add(1,Ordering::Release);}
         if self.in_place() {
             return;
         }
@@ -6370,6 +6374,7 @@ impl Shadow {
     /// The copy's bytes at offsets `[from, to)` change: a kept snapshot is
     /// not current there any more.
     fn changed(&self, from: usize, to: usize) {
+        if from<to && crate::final68::enabled(){self.final68_revision.fetch_add(1,Ordering::Release);}
         if !keeps() || from >= to {
             return;
         }
@@ -6385,6 +6390,7 @@ impl Shadow {
     /// Marks kept snapshot pieces dirty for a batch of `(offset, len)` runs
     /// relative to `base` under a single lock acquisition.
     fn changed_runs(&self, base: usize, runs: &[(usize, usize)]) {
+        if !runs.is_empty() && crate::final68::enabled(){self.final68_revision.fetch_add(1,Ordering::Release);}
         if !keeps() || runs.is_empty() {
             return;
         }
@@ -6898,6 +6904,95 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         crate::lifecycle64::refresh(from,to);
+        // Producer certificates are local to a backing identity and only
+        // apply to a fully contained, read-only interval. Never suppress a
+        // card upload, pending write, readback, or a resource's first fill.
+        if !crate::final68::enabled() || !self.final68_candidate(from,to){
+            return self.update_free_legacy(from,to);
+        }
+        let Some(token)=crate::final68::token(from,to) else{return self.update_free_legacy(from,to);};
+        let proof=self.final68_proof(from,to,token);
+        let had=crate::final68::held(proof);
+        let mut checked=false;
+        if had {
+            if crate::final68::hit(proof){
+                if !crate::final68::audit_room(to-from){return self.update_free_legacy(from,to);}
+                checked=true;
+                let equal=self.final68_compare(from,to);
+                if !self.final68_valid(proof){
+                    crate::final68::forget(proof);return self.update_free_legacy(from,to);
+                }
+                crate::final68::compared(to-from,equal,true);
+                if !equal {
+                    crate::final68::forget(proof);
+                    // Audit mode never substitutes for the legacy refresh.
+                    // In skip mode an actual mismatch is a correctness stop,
+                    // not permission to quietly continue with old GPU data.
+                    if crate::final68::skip(){crate::host::fail(format_args!("stage68 finality mismatch at {from:#x}+{:#x}, class {}, generation {}; disable VICTORY_STAGE68_FINALS_SKIP",to-from,token.class,token.generation));}
+                    tracing::warn!(address=format_args!("{from:#x}"),bytes=to-from,class=token.class,generation=token.generation,"stage68 proposed skip rejected by byte audit");
+                    crate::lifecycle64::invalidate(from,to-from);
+                    return self.update_free_legacy(from,to);
+                }
+            }
+            if crate::final68::skip() && self.final68_valid(proof){
+                crate::final68::skipped(to-from);
+                return 0;
+            }
+        }
+        let copied=self.update_free_legacy(from,to);
+        let after=self.final68_proof(from,to,token);
+        // Never certify a failed or incomplete legacy fill. Compare against
+        // the actual resident bytes once; no extra persistent byte copy.
+        if self.final68_valid(after) {
+            if had && checked && proof==after {
+                // The audit just verified this exact backing revision.
+                crate::final68::remember(after);
+            } else if crate::final68::audit_room(to-from) {
+                let equal=self.final68_compare(from,to);
+                crate::final68::compared(to-from,equal,false);
+                if equal && self.final68_valid(after){crate::final68::remember(after);crate::final68::seeded();}
+                else if !equal{crate::final68::forget(after);}
+            }
+        }
+        copied
+    }
+
+    fn final68_candidate(&self,from:usize,to:usize)->bool{
+        (4096..=(8<<20)).contains(&to.saturating_sub(from)) && !self.in_place() && !self.written()
+            && !self.has_pending.load(Ordering::Acquire) && !self.mapped
+            && !self.changes_only.load(Ordering::Relaxed) && !self.words_kept.load(Ordering::Relaxed)
+            && !crate::host::upcheck::on()
+    }
+    fn final68_proof(&self,from:usize,to:usize,token:crate::final68::Token)->crate::final68::Proof{
+        crate::final68::Proof{id:self.id,revision:self.final68_revision.load(Ordering::Acquire),epoch:crate::final68::epoch(),from,to,token}
+    }
+    fn final68_valid(&self,p:crate::final68::Proof)->bool{
+        self.final68_candidate(p.from,p.to) && self.final68_proof(p.from,p.to,p.token)==p
+            && crate::final68::token(p.from,p.to)==Some(p.token)
+            && self.final68_proof(p.from,p.to,p.token)==p
+    }
+    fn final68_compare(&self,from:usize,to:usize)->bool{
+        const CHUNK:usize=64<<10;
+        thread_local!{static SCRATCH:std::cell::RefCell<Vec<u8>>=const{std::cell::RefCell::new(Vec::new())};}
+        SCRATCH.with_borrow_mut(|scratch|{
+            scratch.resize(CHUNK,0);
+            let mut at=from;
+            while at<to{
+                let offset=at-self.start as usize;
+                let n=(to-at).min(CHUNK).min(TILE-offset%TILE);
+                let Some(held)=self.cpu_at(offset).filter(|p|!p.is_null()) else{return false;};
+                if !crate::host::read_into(at as *const u8,&mut scratch[..n]){return false;}
+                // As with ordinary refreshes, these are disjoint ranges of
+                // the backing, and the owner retains every populated tile.
+                let resident=unsafe{std::slice::from_raw_parts(held.cast_const(),n)};
+                if resident!=&scratch[..n]{return false;}
+                at+=n;
+            }
+            true
+        })
+    }
+
+    fn update_free_legacy(&self, from: usize, to: usize) -> usize {
         let began = std::time::Instant::now();
         // (Which way the range was refreshed, for [`REFRESH_PATHS`].)
         let tally = |path: usize, copied: usize| {
@@ -7481,6 +7576,7 @@ impl Shadow {
     /// `copied` (and the count of pages never copied), the ranges taken
     /// whole that hold any of it, and `min_taken`.
     fn page_failed(&self, page: usize) {
+        if crate::final68::enabled(){self.final68_revision.fetch_add(1,Ordering::Release);}
         let start = self.start as usize;
         let (lo, hi) = (start + page * TILE, start + (page + 1) * TILE);
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -8491,6 +8587,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map=buffers();
     if crate::wc65::overlap(start,len){crate::wc65::stop("overlapping buffer registration",start,len);}
     crate::wc65::registered(resource,start,len);
+    crate::final68::invalidate(start as usize,len as usize);
     if crate::heapfeed::overlaps(start,len) && crate::heapfeed::holding(start,len).is_none(){crate::heapfeed::stop("partially overlapping registered buffer",start,len);}
     map.insert(
         (start, resource),
@@ -8507,6 +8604,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     if let Some(e)=map.get(&(start,resource)) && crate::heapfeed::candidate(start,e.end-start) && crate::heapfeed::overlaps(start,e.end-start){crate::heapfeed::stop("canonical root released",start,e.end-start);}
     let gone=map.remove(&(start, resource));
     crate::wc65::unregister(resource,start);drop(map);
+    if crate::final68::enabled() && let Some(e)=gone.as_ref(){crate::lifecycle64::invalidate(start as usize,e.end.saturating_sub(start) as usize);}
     if let Some(s)=gone.and_then(|e|e.shadow).filter(|s|s.native65){crate::host::retire(s);}
 }
 

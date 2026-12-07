@@ -24,6 +24,8 @@ pub mod lifecycle64;
 #[cfg(windows)]
 pub mod wc65;
 #[cfg(windows)]
+pub mod final68;
+#[cfg(windows)]
 mod heapfeed;
 #[cfg(windows)]
 mod byteviews;
