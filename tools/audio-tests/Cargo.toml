@@ -1,0 +1,19 @@
+[package]
+name = "larp-audio-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone so running the audio tests does not build the Windows GPU stack.
+[workspace]
+
+[dependencies]
+larp-formats = { path = "../../crates/larp-formats" }
+tracing = "0.1.44"
+
+[features]
+diagnostics = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"

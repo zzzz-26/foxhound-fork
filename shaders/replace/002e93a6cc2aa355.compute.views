@@ -1,0 +1,8 @@
+# The structure views 002e93a6cc2aa355.compute.hlsl traces (README "Ray tracing"):
+# k  root parameter  dword
+# view 0 (t248): the pass's fixed view, the structure view at +0x60 of the table at root parameter 1
+# (console s_load_dwordx4 at 0x4780); the fixed copy of the trace, run when the light record's slot is 0.
+0 1 24
+# The heap copy of the trace takes its structure from the view heap, at the slot in light record +0x60
+# bits 0-23 (console s_load_dwordx4 at 0x1CE8).
+heap

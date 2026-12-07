@@ -1,0 +1,54 @@
+[package]
+name = "larp-hle"
+description = "Our implementation of the Xbox system API surface the title imports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-core.workspace = true
+larp-gpu.workspace = true
+larp-loader.workspace = true
+larp-pe.workspace = true
+larp-formats.workspace = true
+larp-game.workspace = true
+opus-pure.workspace = true
+zlib-rs.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+larp-tracy.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# Debugging switches (scripted keys and the like).
+diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
+# NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
+aftermath = ["larp-gpu/aftermath"]
+
+[lints]
+workspace = true

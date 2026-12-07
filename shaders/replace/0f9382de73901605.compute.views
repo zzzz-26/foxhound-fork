@@ -1,0 +1,5 @@
+# k  root parameter  dword: the structure views 0f9382de73901605.compute.hlsl traces (README "Ray tracing")
+# view 0 (t248): +0x20 of the table at root parameter 1 (console s[0:3], s_load_dwordx4 at 0x744), site 1
+# view 1 (t249): +0x80 of that table (console s[32:35], s_load_dwordx4 at 0x108), sites 2 and 3
+0 1 8
+1 1 32

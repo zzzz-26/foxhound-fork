@@ -1,0 +1,846 @@
+//! Readback objects: the buffers the title creates with the readback mark
+//! (bit 2 of the GPU's kind, `(mem_flags >> 3) & 2`) and a GPU-write bind,
+//! in either heap: the members of the readback rings `gbuf_readback_create`
+//! 0x141D40F90 makes. The GPU
+//! writes them
+//! (shaders through UAV views, copies into the ring's write slot), the
+//! title marks the write at its recording (`gbuf_readback_mark_written`,
+//! a frame stamp, no fence) and reads the member 2 to 3 frames later
+//! through `gbuf_readback_try_lock` (a `tex_lock` of mode 1, a Map for
+//! reading) [V].
+//!
+//! Each is the GPU's from its creation to its release (taken at
+//! `crate::wcheap::registering`): one card buffer, never refreshed from
+//! title memory, never asked about, snapshotted or compared. The ranges the
+//! lists of a submission declare written in it are copied behind the
+//! submission ([`copies`], in the list `super::behind` records) and land at
+//! the title's address once it has run ([`land`]), as the layer's own write.
+//! A read lock waits for nothing: it finds the newest copy landed, and is
+//! counted by what it finds ([`locked`]).
+//!
+//! The CPU writes one kind of them: the vfx triangle collection's members
+//! (`pass_vfx_triangle_collection_create_q`, 2000 x 4 B, GPU's kind 3),
+//! into which `sub_141F79B60` copies the CPU's records while it holds the
+//! read lock, before `sub_1401DB890` unlocks it; the next GPU use of the
+//! member reads them [V]. So at each lock's close title memory is compared
+//! with what the layer last left there (the last landing, or the last
+//! upload) and, where it differs, the whole member goes up to the card
+//! ahead of the next submission ([`closing`]).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock};
+#[cfg(feature = "diagnostics")]
+use std::sync::Weak;
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+use crate::host::{Host, HostList};
+use crate::shadow::{Shadow, joined};
+
+#[cfg(test)]
+mod tests;
+
+macro_rules! once {
+    ($($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!($($arg)*));
+    }};
+}
+
+/// A readback object.
+pub(crate) struct Readback {
+    pub(crate) start: usize,
+    pub(crate) len: usize,
+    /// In the coherent heap (else the write-combined heap).
+    #[cfg(feature = "diagnostics")]
+    coherent: bool,
+    /// False once released. Holds release off while a landing is writing.
+    alive: Mutex<bool>,
+    /// Its copy on the card, once made (the check's compares).
+    #[cfg(feature = "diagnostics")]
+    copy: Mutex<Weak<Shadow>>,
+    /// Read-back buffers with the submission that last used each.
+    buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
+    /// The frames the copies in the air were sent in, oldest first.
+    in_air: Mutex<VecDeque<u64>>,
+    /// The frame the last landed copy was sent in, plus one (0: none).
+    landed_sent: AtomicU64,
+    /// Copies sent (not the check's compares).
+    sent: AtomicU64,
+    /// Odd while the layer writes its title memory (a landing); moved by
+    /// every landing and every upload.
+    seq: AtomicU64,
+    /// The hash of its title memory as the layer last left it (a landing)
+    /// or sent it up (an upload); `None` before either.
+    hash: Mutex<Option<[u8; 32]>>,
+    #[cfg(feature = "diagnostics")]
+    landings: AtomicU64,
+    /// Read locks by what they found ([`Found`]).
+    #[cfg(feature = "diagnostics")]
+    reads: [AtomicU64; FOUND],
+    /// CPU writes found at a lock's close.
+    #[cfg(feature = "diagnostics")]
+    cpu_writes: AtomicU64,
+    /// With the check: title memory's hash at a read with no copy in the
+    /// air, with `seq` and `sent` then, for a copy that only compares; and
+    /// the frame of the last such read, plus one.
+    #[cfg(feature = "diagnostics")]
+    verify: Mutex<Option<([u8; 32], u64, u64)>>,
+    #[cfg(feature = "diagnostics")]
+    verified: AtomicU64,
+    /// The frame the check last judged a read in, plus one.
+    #[cfg(feature = "diagnostics")]
+    checked: AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    said: AtomicBool,
+}
+
+/// What a read lock found.
+#[cfg(feature = "diagnostics")]
+const FOUND: usize = 4;
+
+impl Readback {
+    fn lock_alive(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.alive.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Its copy on the card is `shadow` (`crate::shadow`, when it is made).
+    pub(crate) fn copy_made(&self, shadow: &Arc<Shadow>) {
+        #[cfg(feature = "diagnostics")]
+        {
+            *self.copy.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(shadow);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = shadow;
+    }
+
+    /// A read-back buffer of its size that no submission in the air uses,
+    /// noted as used by `number`.
+    fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
+        const MOST: usize = 4;
+        let finished = crate::host::finished();
+        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
+            b.1 = number;
+            return Some(b.0.clone());
+        }
+        let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
+        crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
+        add(BUFFERS, 1);
+        add(BUFFER_BYTES, self.len as u64);
+        if buffers.len() < MOST {
+            buffers.push((buffer.clone(), number));
+        }
+        Some(buffer)
+    }
+}
+
+/// By start; they do not overlap.
+static OBJECTS: RwLock<BTreeMap<usize, Arc<Readback>>> = RwLock::new(BTreeMap::new());
+/// Whether any was made (one relaxed load at every lock otherwise).
+static ANY: AtomicBool = AtomicBool::new(false);
+
+fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Readback>>> {
+    OBJECTS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Readback>>> {
+    OBJECTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+// ----- Counts (since the start) -----
+
+const MADE: usize = 0; // + heap (0 write-combined, 1 coherent)
+const MADE_BYTES: usize = 2; // + heap
+const RELEASED: usize = 4;
+const OVER: usize = 5;
+const WRITER_SUBMISSIONS: usize = 6;
+const COPIES: usize = 7;
+const COPY_BYTES: usize = 8;
+const NO_BUFFER: usize = 9;
+const NO_LIST: usize = 10;
+const BUFFERS: usize = 11;
+const BUFFER_BYTES: usize = 12;
+const LANDED: usize = 13;
+const LANDED_BYTES: usize = 14;
+const LATENCY_FRAMES: usize = 15;
+const LATENCY_MOST: usize = 16;
+const GONE: usize = 17;
+const NOT_MAPPED: usize = 18;
+/// Read locks: every copy sent had landed; a newer copy in the air with
+/// the last landed sent up to 1, 2, 3 or more frames before; a copy in the
+/// air and none landed; no copy ever sent (the GPU never wrote it).
+const READ_CURRENT: usize = 19;
+const READ_IN_AIR: usize = 20; // + 0..3
+const READ_NOTHING: usize = 23;
+const READ_NEVER: usize = 24;
+const WRITE_LOCKS: usize = 25;
+/// At a lock's close: title memory as the layer left it; differing (a CPU
+/// write), sent up whole, and its bytes; of them with a copy in the air;
+/// of them before the copy was made (sent when it is); not judged (a
+/// landing under way, not readable).
+const CLOSES: usize = 26;
+const CLOSE_UNCHANGED: usize = 27;
+const CPU_WRITES: usize = 28;
+const CPU_WRITE_BYTES: usize = 29;
+const CPU_WRITES_IN_AIR: usize = 30;
+const CPU_WRITES_NO_COPY: usize = 31;
+const CLOSE_NOT_JUDGED: usize = 32;
+/// The check.
+#[cfg(feature = "diagnostics")]
+const C_READS: usize = 33;
+#[cfg(feature = "diagnostics")]
+const C_EQUAL: usize = 34;
+#[cfg(feature = "diagnostics")]
+const C_DIFFERENT: usize = 35;
+#[cfg(feature = "diagnostics")]
+const C_NOT_HASHED: usize = 36;
+#[cfg(feature = "diagnostics")]
+const VERIFY_COPIES: usize = 37;
+#[cfg(feature = "diagnostics")]
+const VERIFY_EQUAL: usize = 38;
+#[cfg(feature = "diagnostics")]
+const VERIFY_DIFFERENT: usize = 39;
+#[cfg(feature = "diagnostics")]
+const VERIFY_SKIPPED: usize = 40;
+const N: usize = 41;
+
+static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+fn add(i: usize, n: u64) {
+    EVER[i].fetch_add(n, Relaxed);
+}
+
+/// With the check: compares asked for and not yet sent.
+#[cfg(feature = "diagnostics")]
+static VERIFY_WAITING: AtomicBool = AtomicBool::new(false);
+
+// ----- Naming -----
+
+/// The title's creation of `[start, start + len)`, a readback object, was
+/// taken as the GPU's (`crate::wcheap::registering`). Another one still
+/// standing over its bytes (its release not seen) is let go (counted).
+pub(crate) fn created(start: usize, len: usize, coherent: bool) {
+    let rb = Arc::new(Readback {
+        start,
+        len,
+        #[cfg(feature = "diagnostics")]
+        coherent,
+        alive: Mutex::new(true),
+        #[cfg(feature = "diagnostics")]
+        copy: Mutex::new(Weak::new()),
+        buffers: Mutex::default(),
+        in_air: Mutex::default(),
+        landed_sent: AtomicU64::new(0),
+        sent: AtomicU64::new(0),
+        seq: AtomicU64::new(0),
+        hash: Mutex::new(None),
+        #[cfg(feature = "diagnostics")]
+        landings: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        reads: [const { AtomicU64::new(0) }; FOUND],
+        #[cfg(feature = "diagnostics")]
+        cpu_writes: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        verify: Mutex::new(None),
+        #[cfg(feature = "diagnostics")]
+        verified: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        checked: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        said: AtomicBool::new(false),
+    });
+    // What the layer leaves there to begin with is what the creation left:
+    // a lock closed before the card copy is made (the title's forced reads)
+    // is then judged against it, not taken for a CPU write.
+    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    let end = start + len;
+    let mut map = objects_mut();
+    let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
+    for s in over {
+        if let Some(old) = map.remove(&s) {
+            *old.lock_alive() = false;
+            add(OVER, 1);
+        }
+    }
+    map.insert(start, rb);
+    ANY.store(true, Relaxed);
+    drop(map);
+    add(MADE + usize::from(coherent), 1);
+    add(MADE_BYTES + usize::from(coherent), len as u64);
+    tracing::debug!(
+        start = format_args!("{start:#x}"),
+        len,
+        heap = if coherent { "coherent" } else { "write-combined" },
+        "a readback object: the GPU's, copied back behind its writers"
+    );
+}
+
+/// The readback object that starts at `start`.
+pub(crate) fn at(start: usize) -> Option<Arc<Readback>> {
+    if !ANY.load(Relaxed) {
+        return None;
+    }
+    objects().get(&start).cloned()
+}
+
+/// The readback object over exactly `[start, start + len)`.
+pub(crate) fn of(start: usize, len: usize) -> Option<Arc<Readback>> {
+    at(start).filter(|r| r.len == len)
+}
+
+/// The readback object at `start` is released (or its creation failed):
+/// its name goes and copies still in the air are not written. Whether one
+/// was there.
+pub(crate) fn released(start: usize) -> bool {
+    if !ANY.load(Relaxed) {
+        return false;
+    }
+    let mut map = objects_mut();
+    let Some(rb) = map.remove(&start) else { return false };
+    *rb.lock_alive() = false;
+    add(RELEASED, 1);
+    true
+}
+
+// ----- The copies -----
+
+/// The guest-address ranges one list declared written in a card copy.
+#[derive(Clone)]
+pub(crate) struct Writes {
+    pub(crate) shadow: Arc<Shadow>,
+    /// Sorted, nonempty intervals. Overlapping and touching intervals are joined.
+    pub(crate) ranges: Vec<(usize, usize)>,
+}
+
+impl Writes {
+    pub(crate) fn insert(&mut self, from: usize, to: usize) {
+        let first = self.ranges.partition_point(|&(_, end)| end < from);
+        let after = self.ranges.partition_point(|&(start, _)| start <= to);
+        if first == after {
+            self.ranges.insert(first, (from, to));
+        } else {
+            self.ranges[first] = (from.min(self.ranges[first].0), to.max(self.ranges[after - 1].1));
+            self.ranges.drain(first + 1..after);
+        }
+    }
+}
+
+/// One object's ranges to copy behind a submission, sharing a read-back buffer.
+pub(super) struct Copy {
+    rb: Arc<Readback>,
+    /// Holds the card buffer until the copy has run.
+    shadow: Arc<Shadow>,
+    buffer: ID3D12Resource,
+    /// Sorted, joined ranges copied, as offsets in the object.
+    ranges: Vec<(usize, usize)>,
+    /// A copy that only compares (the check): title memory's hash at a
+    /// read, with the object's `seq` and `sent` then.
+    #[cfg(feature = "diagnostics")]
+    verify: Option<([u8; 32], u64, u64)>,
+}
+
+impl Copy {
+    fn bytes(&self) -> u64 {
+        self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
+    }
+}
+
+/// A copy recorded behind a submission, landed once it has run.
+pub(crate) struct Back {
+    copy: Copy,
+    /// The frame it was sent in.
+    frame: u64,
+}
+
+/// The ranges of readback objects the lists of `runs` declared written
+/// (`HostList::readback_writes`), joined per object generation, with one
+/// read-back buffer per object; with the check,
+/// the compares asked for at reads of objects this submission does not
+/// write.
+pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
+    if !ANY.load(Relaxed) {
+        return Vec::new();
+    }
+    let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
+    for run in runs {
+        for Writes { shadow, mut ranges } in run.readback_writes() {
+            let Some(rb) = shadow.readback().cloned() else { continue };
+            ranges.retain_mut(|(from, to)| {
+                *from = from.saturating_sub(rb.start);
+                *to = to.saturating_sub(rb.start).min(rb.len);
+                *from < *to
+            });
+            if ranges.is_empty() {
+                continue;
+            }
+            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
+                Some((_, _, merged)) => merged.extend(ranges),
+                None => writes.push((rb, shadow, ranges)),
+            }
+        }
+    }
+    if !writes.is_empty() {
+        add(WRITER_SUBMISSIONS, 1);
+    }
+    let mut out = Vec::with_capacity(writes.len());
+    for (rb, shadow, ranges) in writes {
+        if !*rb.lock_alive() {
+            continue;
+        }
+        let Some(buffer) = rb.buffer(host, number) else {
+            add(NO_BUFFER, 1);
+            continue;
+        };
+        out.push(Copy {
+            rb,
+            shadow,
+            buffer,
+            ranges: joined(ranges),
+            #[cfg(feature = "diagnostics")]
+            verify: None,
+        });
+    }
+    #[cfg(feature = "diagnostics")]
+    if VERIFY_WAITING.swap(false, Relaxed) {
+        let all: Vec<Arc<Readback>> = objects().values().cloned().collect();
+        for rb in all {
+            let Some(v) = rb.verify.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
+            let copy = rb.copy.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+            let Some(shadow) = copy.filter(|_| !out.iter().any(|c| Arc::ptr_eq(&c.rb, &rb))) else {
+                add(VERIFY_SKIPPED, 1);
+                continue;
+            };
+            let Some(buffer) = rb.buffer(host, number) else {
+                add(VERIFY_SKIPPED, 1);
+                continue;
+            };
+            let len = rb.len;
+            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+        }
+    }
+    out
+}
+
+/// Records `copies` on `list`, behind what the submission's shaders wrote.
+pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
+    if copies.is_empty() {
+        return;
+    }
+    // SAFETY: an open list; the card buffers and read-back buffers are live
+    // (the copies hold them); each range lies inside both (the read-back
+    // buffer has the object's size, the card buffer at least that).
+    unsafe {
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        for c in copies {
+            for &(from, to) in &c.ranges {
+                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+            }
+        }
+    }
+}
+
+/// The list holding `copies` could not be recorded.
+pub(super) fn not_recorded(copies: &[Copy]) {
+    add(NO_LIST, copies.len() as u64);
+}
+
+/// `copies` are recorded behind the submission `last` ends, sent in
+/// `frame`: they land with it ([`land`]).
+pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
+    if copies.is_empty() {
+        return;
+    }
+    let mut backs = Vec::with_capacity(copies.len());
+    for c in copies {
+        #[cfg(feature = "diagnostics")]
+        let compare = c.verify.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let compare = false;
+        if compare {
+            #[cfg(feature = "diagnostics")]
+            add(VERIFY_COPIES, 1);
+        } else {
+            add(COPIES, 1);
+            add(COPY_BYTES, c.bytes());
+            c.rb.sent.fetch_add(1, Relaxed);
+            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+        }
+        backs.push(Back { copy: c, frame });
+    }
+    last.defer_readback_backs(backs);
+}
+
+/// The hash of the object's title memory now; `None` if not readable.
+fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        s.resize(rb.len, 0);
+        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
+    })
+}
+
+/// The copies of a submission that has run: each range written at the
+/// title's address as the layer's own write.
+pub(crate) fn land(backs: Vec<Back>) {
+    let _zone = larp_tracy::zone!("copies back: readback objects land");
+    let frame = crate::frame::current();
+    for back in backs {
+        let c = &back.copy;
+        let rb = &c.rb;
+        #[cfg(feature = "diagnostics")]
+        if let Some(v) = c.verify {
+            verify(c, v);
+            continue;
+        }
+        rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let waited = frame.saturating_sub(back.frame);
+        add(LATENCY_FRAMES, waited);
+        EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+        let alive = rb.lock_alive();
+        if !*alive {
+            add(GONE, 1);
+            continue;
+        }
+        let mut data = std::ptr::null_mut();
+        let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
+        // SAFETY: our read-back buffer, written by the submission that has
+        // run; the range lies inside it.
+        if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
+            add(NOT_MAPPED, 1);
+            once!("a readback object's read-back buffer could not be mapped: not written");
+            continue;
+        }
+        rb.seq.fetch_add(1, Relaxed);
+        for &(from, to) in &c.ranges {
+            let at = rb.start + from;
+            let len = to - from;
+            crate::watch::our_write(at, len, || {
+                // SAFETY: this interval lies in the mapped range and was copied by the GPU.
+                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+            });
+        }
+        // SAFETY: mapped above; nothing written.
+        unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
+        // The whole object as the layer leaves it: what a lock's close and
+        // the check compare title memory with.
+        *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(rb);
+        rb.seq.fetch_add(1, Relaxed);
+        rb.landed_sent.store(back.frame + 1, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        rb.landings.fetch_add(1, Relaxed);
+        add(LANDED, 1);
+        add(LANDED_BYTES, c.bytes());
+    }
+}
+
+/// `bytes`, the object's title memory, went up to its card copy
+/// (`crate::shadow`'s uploads): what the layer left on the card.
+pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
+    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(*blake3::hash(bytes).as_bytes());
+    rb.seq.fetch_add(2, Relaxed);
+}
+
+// ----- The title's locks -----
+
+/// `tex_lock` returned true on the readback object `rb`; `read`: mode 1
+/// (`gbuf_readback_try_lock` sets it). A read finds title memory as it is,
+/// the newest copy landed, and is counted by what that is; nothing waits.
+pub(crate) fn locked(rb: &Readback, read: bool) {
+    if !read {
+        add(WRITE_LOCKS, 1);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::debug!(
+                start = format_args!("{:#x}", rb.start),
+                len = rb.len,
+                "readback objects: a lock that may write on one (its close sends a CPU write up; said once; counted)"
+            );
+        });
+        return;
+    }
+    let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
+    let landed = rb.landed_sent.load(Relaxed);
+    let frame = crate::frame::current();
+    let found = match (landed, in_air) {
+        (0, None) => {
+            add(READ_NEVER, 1);
+            3
+        }
+        (0, Some(_)) => {
+            add(READ_NOTHING, 1);
+            2
+        }
+        (_, Some(_)) => {
+            let age = frame.saturating_sub(landed - 1).clamp(1, 3);
+            add(READ_IN_AIR + age as usize - 1, 1);
+            1
+        }
+        (_, None) => {
+            add(READ_CURRENT, 1);
+            0
+        }
+    };
+    #[cfg(feature = "diagnostics")]
+    {
+        rb.reads[found].fetch_add(1, Relaxed);
+        check(rb, in_air.is_none(), frame);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = found;
+}
+
+/// `tex_unlock` is about to run on a lock of the readback object `rb`:
+/// title memory differing from what the layer last left there is a CPU
+/// write, which goes up whole to the card ahead of the next submission.
+pub(crate) fn closing(rb: &Readback) {
+    add(CLOSES, 1);
+    let seq = rb.seq.load(Relaxed);
+    let now = if seq % 2 == 0 { title_hash(rb) } else { None };
+    let Some(now) = now.filter(|_| rb.seq.load(Relaxed) == seq) else {
+        add(CLOSE_NOT_JUDGED, 1);
+        return;
+    };
+    if *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) == Some(now) {
+        add(CLOSE_UNCHANGED, 1);
+        return;
+    }
+    add(CPU_WRITES, 1);
+    add(CPU_WRITE_BYTES, rb.len as u64);
+    #[cfg(feature = "diagnostics")]
+    rb.cpu_writes.fetch_add(1, Relaxed);
+    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        add(CPU_WRITES_IN_AIR, 1);
+    }
+    if !crate::shadow::readback_written(rb.start as u64) {
+        add(CPU_WRITES_NO_COPY, 1);
+    }
+}
+
+// ----- The check -----
+
+/// The check at a read lock (diagnostics builds), once a frame per
+/// object: title memory against what the layer last left there; and every
+/// few frames, with no copy in the air, a copy behind the next submission
+/// that only compares the card's bytes with title memory at this read.
+#[cfg(feature = "diagnostics")]
+fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
+    if rb.checked.swap(frame + 1, Relaxed) == frame + 1 {
+        return;
+    }
+    add(C_READS, 1);
+    let seq = rb.seq.load(Relaxed);
+    let have = if seq % 2 == 0 { title_hash(rb) } else { None };
+    let Some(have) = have.filter(|_| rb.seq.load(Relaxed) == seq) else {
+        add(C_NOT_HASHED, 1);
+        return;
+    };
+    const VERIFY_EVERY: u64 = 8;
+    let last = rb.verified.load(Relaxed);
+    if nothing_in_air && (last == 0 || frame + 1 >= last + VERIFY_EVERY) {
+        rb.verified.store(frame + 1, Relaxed);
+        *rb.verify.lock().unwrap_or_else(|e| e.into_inner()) = Some((have, seq, rb.sent.load(Relaxed)));
+        VERIFY_WAITING.store(true, Relaxed);
+    }
+    match *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) {
+        None => add(C_NOT_HASHED, 1),
+        Some(want) if want == have => add(C_EQUAL, 1),
+        Some(_) => {
+            add(C_DIFFERENT, 1);
+            if !rb.said.swap(true, Relaxed) {
+                tracing::debug!(
+                    start = format_args!("{:#x}", rb.start),
+                    len = rb.len,
+                    "readback objects checked: title memory at a read lock differs from what the layer last left \
+                     there (said once per object)"
+                );
+            }
+        }
+    }
+}
+
+/// A copy that only compares: the card's bytes, unchanged by any landing,
+/// upload or copy sent since the read, against title memory's hash then.
+#[cfg(feature = "diagnostics")]
+fn verify(copy: &Copy, (hash, seq, sent): ([u8; 32], u64, u64)) {
+    let rb = &copy.rb;
+    if !*rb.lock_alive() || rb.seq.load(Relaxed) != seq || rb.sent.load(Relaxed) != sent {
+        add(VERIFY_SKIPPED, 1);
+        return;
+    }
+    let mut data = std::ptr::null_mut();
+    let read = D3D12_RANGE { Begin: 0, End: rb.len };
+    // SAFETY: our read-back buffer of the object's size, written by the
+    // submission that has run.
+    if unsafe { copy.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
+        add(VERIFY_SKIPPED, 1);
+        return;
+    }
+    // SAFETY: mapped above, `len` bytes.
+    let card = *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes();
+    // SAFETY: mapped above; nothing written.
+    unsafe { copy.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
+    if card == hash {
+        add(VERIFY_EQUAL, 1);
+    } else {
+        add(VERIFY_DIFFERENT, 1);
+        static SAID: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&rb.start) {
+            said.push(rb.start);
+            tracing::warn!(
+                start = format_args!("{:#x}", rb.start),
+                len = rb.len,
+                "readback objects checked: the card's bytes differ from title memory at a read lock with no copy in \
+                 the air (said once per object)"
+            );
+        }
+    }
+}
+
+// ----- The report -----
+
+/// The frame lines (diagnostics; `super::report`).
+#[cfg(feature = "diagnostics")]
+pub(super) fn report(frames: f64) {
+    static LAST: Mutex<[u64; N]> = Mutex::new([0; N]);
+    let ever: [u64; N] = std::array::from_fn(|i| EVER[i].load(Relaxed));
+    let d: [u64; N] = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::array::from_fn(|i| ever[i] - last[i]);
+        *last = ever;
+        d
+    };
+    let per = |i: usize| d[i] as f64 / frames;
+    let mb = |i: usize| d[i] as f64 / 1e6 / frames;
+    // Now, by heap and size: objects, and since their making copies sent,
+    // landed, read locks by what they found, CPU writes found.
+    #[derive(Default)]
+    struct Group {
+        n: u64,
+        sent: u64,
+        landed: u64,
+        reads: [u64; FOUND],
+        cpu: u64,
+    }
+    let mut groups: BTreeMap<(bool, usize), Group> = BTreeMap::new();
+    let mut now = [(0u64, 0u64); 2];
+    for rb in objects().values() {
+        let g = groups.entry((rb.coherent, rb.len)).or_default();
+        g.n += 1;
+        g.sent += rb.sent.load(Relaxed);
+        g.landed += rb.landings.load(Relaxed);
+        for (i, r) in rb.reads.iter().enumerate() {
+            g.reads[i] += r.load(Relaxed);
+        }
+        g.cpu += rb.cpu_writes.load(Relaxed);
+        let h = &mut now[usize::from(rb.coherent)];
+        h.0 += 1;
+        h.1 += rb.len as u64;
+    }
+    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED];
+    tracing::debug!(
+        "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
+         write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \
+         heap ({:.3} MB); since the start made {} / {} ({:.2} / {:.2} MB), released {}, let go under a creation over them \
+         {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); not made: no read-back \
+         buffer {:.2}, no list {:.2}; read-back buffers made {:.2} ({:.3} MB); landed {:.1} ({:.3} MB), frames from send \
+         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}",
+        now[1].0,
+        now[1].1 as f64 / 1e6,
+        now[0].0,
+        now[0].1 as f64 / 1e6,
+        ever[MADE + 1],
+        ever[MADE],
+        ever[MADE_BYTES + 1] as f64 / 1e6,
+        ever[MADE_BYTES] as f64 / 1e6,
+        ever[RELEASED],
+        ever[OVER],
+        per(WRITER_SUBMISSIONS),
+        per(COPIES),
+        mb(COPY_BYTES),
+        per(NO_BUFFER),
+        per(NO_LIST),
+        per(BUFFERS),
+        mb(BUFFER_BYTES),
+        per(LANDED),
+        mb(LANDED_BYTES),
+        if landed > 0 { d[LATENCY_FRAMES] as f64 / landed as f64 } else { 0.0 },
+        ever[LATENCY_MOST],
+        per(GONE),
+        per(NOT_MAPPED),
+    );
+    tracing::debug!(
+        "  readback objects' locks per frame: read locks {:.2}: every copy sent had landed (the newest GPU write \
+         handed back) {:.2}, a newer copy in the air (the last landed handed back, its copy sent up to 1 frame before \
+         {:.2}, 2 {:.2}, 3 or more {:.2}), a copy in the air and none landed {:.2}, no copy ever sent (the GPU never \
+         wrote it) {:.2}; locks that may write {:.2} (since the start {}); at a lock's close {:.2}: title memory as the \
+         layer left it {:.2}, a CPU write found and the object sent up whole {:.2} ({:.3} MB; of them with a copy in the \
+         air {:.2}, before its card copy was made {:.2}), not judged {:.2}; the read waits for no copy (0 ms); since the \
+         start {} read locks, {} with a copy in the air, {} CPU writes found",
+        per(READ_CURRENT)
+            + per(READ_IN_AIR)
+            + per(READ_IN_AIR + 1)
+            + per(READ_IN_AIR + 2)
+            + per(READ_NOTHING)
+            + per(READ_NEVER),
+        per(READ_CURRENT),
+        per(READ_IN_AIR),
+        per(READ_IN_AIR + 1),
+        per(READ_IN_AIR + 2),
+        per(READ_NOTHING),
+        per(READ_NEVER),
+        per(WRITE_LOCKS),
+        ever[WRITE_LOCKS],
+        per(CLOSES),
+        per(CLOSE_UNCHANGED),
+        per(CPU_WRITES),
+        mb(CPU_WRITE_BYTES),
+        per(CPU_WRITES_IN_AIR),
+        per(CPU_WRITES_NO_COPY),
+        per(CLOSE_NOT_JUDGED),
+        (READ_CURRENT..=READ_NEVER).map(|i| ever[i]).sum::<u64>(),
+        (READ_IN_AIR..=READ_NOTHING).map(|i| ever[i]).sum::<u64>(),
+        ever[CPU_WRITES],
+    );
+    for ((coherent, len), g) in &groups {
+        tracing::debug!(
+            "  readback objects of {len} B in the {} heap: {} now; since their making copies sent {}, landed {}; read \
+             locks {} (every copy landed {}, a newer copy in the air {}, a copy in the air and none landed {}, never \
+             written {}); CPU writes found at a lock's close {}",
+            if *coherent { "coherent" } else { "write-combined" },
+            g.n,
+            g.sent,
+            g.landed,
+            g.reads.iter().sum::<u64>(),
+            g.reads[0],
+            g.reads[1],
+            g.reads[2],
+            g.reads[3],
+            g.cpu,
+        );
+    }
+    tracing::debug!(
+        "  readback objects checked per frame, read locks judged (once a frame per \
+         object) {:.2}: title memory against what the layer last left there: equal {:.2}, different {:.2}, not \
+         hashed {:.2}; copies that only compare {:.2}: the card's bytes equal to title memory at the read {:.2}, \
+         different {:.2} (expected 0), not judged {:.2}; since the start {} judged, {} different, {} compares, {} \
+         the card different",
+        per(C_READS),
+        per(C_EQUAL),
+        per(C_DIFFERENT),
+        per(C_NOT_HASHED),
+        per(VERIFY_COPIES),
+        per(VERIFY_EQUAL),
+        per(VERIFY_DIFFERENT),
+        per(VERIFY_SKIPPED),
+        ever[C_READS],
+        ever[C_DIFFERENT],
+        ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
+        ever[VERIFY_DIFFERENT],
+    );
+}

@@ -1,0 +1,5 @@
+# k  root parameter  dword: the structure views sites 1-4 trace (README "Ray tracing")
+# view 0 (t248): the table s[60:61] (root parameter 1) +0x40, s_load_dwordx4 s[20:23] at 0x1990; sites 1 and 3.
+0 1 16
+# view 1 (t249): the table +0x20, s_load_dwordx4 s[52:55] at 0x2758; sites 2 and 4.
+1 1 8

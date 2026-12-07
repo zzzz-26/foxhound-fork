@@ -1,0 +1,20 @@
+[package]
+name = "larp-core"
+description = "Shared plumbing: paths, the guard that keeps game data out of the source tree, logging."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+tracing-subscriber.workspace = true
+
+[features]
+# Lets `LARP_LOG` enable debug and trace output.
+diagnostics = []
+
+[lints]
+workspace = true

@@ -1,0 +1,4 @@
+# k  root parameter  dword: the structure view site 1 traces (README "Ray tracing")
+# view 0 (t248): the table at root parameter 1 (console slot 1, s[2:3]) +0x00, s_load_dwordx4 s[16:19] at 0x98; the
+# translation reads its address words as user data Other(257)/Other(258) at 1/0.
+0 1 0
